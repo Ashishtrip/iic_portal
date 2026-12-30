@@ -7,9 +7,24 @@ import { computeDeadlinesForTrigger } from '../modules/moduleB/deadlineFeeEngine
 import { GitVisibilityChecker, RepositoryBundle } from '../repositories/interfaces';
 import { diffCalendarDays, nowUtcIso, toIstCalendarDate, workingDaysBetween } from '../time';
 import { JobRun } from '../types';
+import { ActivityService } from '../activity/activityService';
+import { CheckInService } from '../checkins/checkInService';
+import { ContributionService } from '../contributions/contributionService';
+import { GitMonitoringService } from '../git/gitMonitoringService';
+import { HealthService } from '../health/healthService';
+import { UnderstandingService } from '../understanding/understandingService';
 import { NotificationService } from './notificationService';
 
 export type JobName = JobRun['jobName'];
+
+export interface MonitoringJobServices {
+  activity?: ActivityService;
+  gitMonitoring?: GitMonitoringService;
+  checkIns?: CheckInService;
+  contributions?: ContributionService;
+  health?: HealthService;
+  understanding?: UnderstandingService;
+}
 
 export class JobScheduler {
   constructor(
@@ -18,7 +33,8 @@ export class JobScheduler {
     private readonly notifications: NotificationService,
     private readonly events: DomainEventBus,
     private readonly gitChecker: GitVisibilityChecker,
-    private readonly clock: () => Date = () => new Date()
+    private readonly clock: () => Date = () => new Date(),
+    private readonly monitoring: MonitoringJobServices = {}
   ) {}
 
   async runJob(instituteId: string, jobName: JobName): Promise<JobRun> {
@@ -84,12 +100,20 @@ export class JobScheduler {
 
         case 'stalled_projects': {
           const inst = await this.repos.institutes.getById(instituteId);
-          const threshold = inst?.stalledThresholdDays ?? 30;
+          const defaultThreshold = inst?.stalledThresholdDays ?? 30;
+          const programmes = await this.repos.programmes.list();
+          const progThresholdMap = new Map<string, number>();
+          for (const pr of programmes) {
+            if (pr.stalledThresholdDays !== null && pr.stalledThresholdDays !== undefined) {
+              progThresholdMap.set(pr.id, pr.stalledThresholdDays);
+            }
+          }
           const projects = (await this.repos.projects.list()).filter(
             (p) => p.instituteId === instituteId && !p.deletedAt && !p.archived
           );
           let marked = 0;
           for (const p of projects) {
+            const threshold = progThresholdMap.get(p.programmeId) ?? defaultThreshold;
             const inactiveDays = diffCalendarDays(toIstCalendarDate(p.lastActivityAt), todayIst);
             const shouldStall = inactiveDays >= threshold;
             if (p.stalled !== shouldStall) {
@@ -97,8 +121,9 @@ export class JobScheduler {
             }
             if (shouldStall) marked += 1;
           }
-          summary = `Evaluated ${projects.length} projects (threshold ${threshold}d); ${marked} marked stalled.`;
+          summary = `Evaluated ${projects.length} projects using per-programme thresholds (default ${defaultThreshold}d); ${marked} marked stalled.`;
           details.stalledCount = marked;
+          details.defaultThreshold = defaultThreshold;
           break;
         }
 
@@ -214,6 +239,120 @@ export class JobScheduler {
           const count = (await this.repos.exports.list()).filter((e) => e.instituteId === instituteId).length;
           summary = `Export worker healthy; ${count} generated pack(s) tracked.`;
           details.exportCount = count;
+          break;
+        }
+
+        case 'github_sync': {
+          if (!this.monitoring.gitMonitoring) {
+            summary = 'GitMonitoringService not configured.';
+            break;
+          }
+          const res = await this.monitoring.gitMonitoring.syncAllActiveLinks(instituteId);
+          summary = `GitHub sync completed: ${res.synced} synced, ${res.errors} errors.`;
+          Object.assign(details, res);
+          break;
+        }
+
+        case 'activity_backfill': {
+          if (!this.monitoring.activity) {
+            summary = 'ActivityService not configured.';
+            break;
+          }
+          const res = await this.monitoring.activity.backfillFromExistingRecords(instituteId);
+          summary = `Activity backfill completed: ${res.inserted} inserted, ${res.skipped} skipped.`;
+          Object.assign(details, res);
+          break;
+        }
+
+        case 'checkin_scheduler': {
+          if (!this.monitoring.checkIns) {
+            summary = 'CheckInService not configured.';
+            break;
+          }
+          const res = await this.monitoring.checkIns.runScheduler(instituteId);
+          summary = `Check-in scheduler completed: ${res.scheduled} scheduled, ${res.pausedForHoliday} paused (holiday), ${res.markedMissed} marked missed.`;
+          Object.assign(details, res);
+          break;
+        }
+
+        case 'checkin_reminders': {
+          if (!this.monitoring.checkIns) {
+            summary = 'CheckInService not configured.';
+            break;
+          }
+          const res = await this.monitoring.checkIns.runReminders(instituteId);
+          summary = `Check-in reminders completed: ${res.reminded} reminded, ${res.escalated} escalated.`;
+          Object.assign(details, res);
+          break;
+        }
+
+        case 'contribution_build': {
+          if (!this.monitoring.contributions) {
+            summary = 'ContributionService not configured.';
+            break;
+          }
+          const res = await this.monitoring.contributions.runNightlyBuild(instituteId);
+          summary = `Contribution build completed: ${res.summariesBuilt} summaries built, ${res.flagsCreated} advisory flags created.`;
+          Object.assign(details, res);
+          break;
+        }
+
+        case 'fairness_flags': {
+          if (!this.monitoring.contributions) {
+            summary = 'ContributionService not configured.';
+            break;
+          }
+          const projects = (await this.repos.projects.list()).filter(
+            (p) => p.instituteId === instituteId && !p.deletedAt && !p.archived
+          );
+          let created = 0;
+          for (const p of projects) {
+            const flags = await this.monitoring.contributions.evaluateFairnessFlags(p.id);
+            created += flags.length;
+          }
+          summary = `Fairness flags evaluated across ${projects.length} projects; ${created} advisory flags active.`;
+          details.flagsActive = created;
+          break;
+        }
+
+        case 'health_compute': {
+          if (!this.monitoring.health) {
+            summary = 'HealthService not configured.';
+            break;
+          }
+          const res = await this.monitoring.health.computeAllHealth(instituteId);
+          summary = `Health snapshots computed: ${res.evaluated} evaluated, ${res.skipped} skipped.`;
+          Object.assign(details, res);
+          break;
+        }
+
+        case 'github_webhook_cleanup': {
+          const cutoff = new Date(this.clock().getTime() - 7 * 86_400_000).toISOString();
+          const purged = await this.repos.webhookDeliveries.purgeOlderThan(cutoff);
+          const remaining = await this.repos.webhookDeliveries.count();
+          summary = `Webhook delivery dedupe cleanup: ${purged} purged, ${remaining} retained.`;
+          details.purged = purged;
+          details.remaining = remaining;
+          break;
+        }
+
+        case 'understanding_analyze':
+        case 'understanding_import':
+        case 'understanding_tool_runner': {
+          if (!this.monitoring.understanding) {
+            summary = 'UnderstandingService not configured.';
+            break;
+          }
+          const runs = (await this.repos.understandingRuns.list()).filter((r) => r.instituteId === instituteId);
+          const queued = runs.filter((r) => r.status === 'QUEUED').length;
+          const running = runs.filter((r) =>
+            ['CLONING', 'VALIDATING', 'PARSING', 'SUMMARISING', 'CLUSTERING'].includes(r.status)
+          ).length;
+          const succeeded = runs.filter((r) => r.status === 'COMPLETED').length;
+          summary = `Understanding queue (${jobName}) checked: ${queued} queued, ${running} running, ${succeeded} succeeded.`;
+          details.queued = queued;
+          details.running = running;
+          details.succeeded = succeeded;
           break;
         }
       }

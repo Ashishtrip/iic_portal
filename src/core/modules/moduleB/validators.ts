@@ -4,6 +4,8 @@
 import {
   DraftFigure,
   IdeaFormData,
+  IprType,
+  ProjectCategory,
   TemplateSection,
   TemplateVersion,
   ValidationIssue,
@@ -19,6 +21,11 @@ export interface ValidatorContext {
   hasAuthorNoc?: boolean;
   applicantType?: 'STUDENT' | 'INSTITUTE' | 'JOINT';
   isSoftwareCopyright?: boolean;
+  projectCategory?: ProjectCategory;
+  categoryMetadata?: Record<string, unknown>;
+  route?: IprType;
+  similarityThresholdPct?: number | null; // Optional college-configured advisory threshold (default null)
+  publicationDisclosureOverrideReason?: string | null;
 }
 
 export type ValidatorFn = (ctx: ValidatorContext) => ValidationIssue[];
@@ -364,6 +371,158 @@ export const VALIDATOR_REGISTRY: Record<string, ValidatorFn> = {
     }
     return issues;
   },
+  // Hardware: requires a Bill of Materials with at least one row (BLOCKING).
+  bom_present: ({ section, value, categoryMetadata }) => {
+    const bom = categoryMetadata?.bom;
+    const hasMetaRows =
+      Array.isArray(bom) &&
+      bom.length > 0 &&
+      bom.some((r) => r && typeof (r as Record<string, unknown>).item === 'string' && String((r as Record<string, unknown>).item).trim().length > 0);
+    const hasDraftRows = value.replace(/<[^>]+>/g, '').trim().length > 10 && /(qty|quantity|cost|bom|item|component|sensor|esp|arduino|module|battery)/i.test(value);
+    if (hasMetaRows || hasDraftRows) return [];
+    return [
+      {
+        validator: 'bom_present',
+        sectionKey: section.key,
+        severity: 'BLOCKING',
+        message: 'Hardware drafts require a Bill of Materials (BOM) with at least one component row.',
+      },
+    ];
+  },
+
+  // Hardware Patent: requires at least one numbered figure (BLOCKING).
+  drawings_required: ({ section, figures, route }) => {
+    if (route === 'COPYRIGHT') return [];
+    if (figures.length > 0 && figures.every((f) => Number.isInteger(f.figureNo) && f.figureNo >= 1)) {
+      return [];
+    }
+    return [
+      {
+        validator: 'drawings_required',
+        sectionKey: section.key,
+        severity: 'BLOCKING',
+        message: 'Hardware patent drafts require at least one numbered drawing/figure.',
+      },
+    ];
+  },
+
+  // Hardware Patent: prototype test evidence is helpful (ADVISORY).
+  prototype_evidence_advisory: ({ section, value, categoryMetadata }) => {
+    const metaTest = String(categoryMetadata?.testResults ?? '').trim();
+    if (value.trim().length > 0 || metaTest.length > 0) return [];
+    return [
+      {
+        validator: 'prototype_evidence_advisory',
+        sectionKey: section.key,
+        severity: 'ADVISORY',
+        message: 'Advisory: Consider attaching prototype test results or bench readings to strengthen enablement.',
+      },
+    ];
+  },
+
+  // Thesis Copyright: requires similarity percentage + report file (BLOCKING);
+  // advisory warning if percentage exceeds optional college-configured threshold (default null/blank).
+  similarity_declared: ({ section, value, categoryMetadata, similarityThresholdPct }) => {
+    const issues: ValidationIssue[] = [];
+    const pctRaw = categoryMetadata?.similarityPct;
+    const pctMatch = /(\d+(?:\.\d+)?)\s*%/.exec(value);
+    const pct =
+      pctRaw !== undefined && pctRaw !== null && pctRaw !== ''
+        ? Number(pctRaw)
+        : pctMatch
+        ? Number(pctMatch[1])
+        : NaN;
+
+    const reportMeta = String(categoryMetadata?.similarityReportFile ?? '').trim();
+    const hasReport =
+      reportMeta.length > 0 ||
+      /(report|pdf|turnitin|urkund|ithenticate|similarity.*\.pdf|file[:\s])/i.test(value);
+
+    if (Number.isNaN(pct) || pct < 0 || pct > 100) {
+      issues.push({
+        validator: 'similarity_declared',
+        sectionKey: section.key,
+        severity: 'BLOCKING',
+        message: 'Thesis/white paper copyright drafts require a declared similarity percentage (0–100%).',
+      });
+    }
+    if (!hasReport) {
+      issues.push({
+        validator: 'similarity_declared',
+        sectionKey: section.key,
+        severity: 'BLOCKING',
+        message: 'Thesis/white paper copyright drafts require a similarity/plagiarism report file reference.',
+      });
+    }
+    if (
+      !Number.isNaN(pct) &&
+      similarityThresholdPct !== undefined &&
+      similarityThresholdPct !== null &&
+      pct > similarityThresholdPct
+    ) {
+      issues.push({
+        validator: 'similarity_declared',
+        sectionKey: section.key,
+        severity: 'ADVISORY',
+        message: `Advisory: Declared similarity (${pct}%) exceeds the configured college threshold (${similarityThresholdPct}%).`,
+      });
+    }
+    return issues;
+  },
+
+  // Any publication or competition date recorded before filing blocks PATENT route
+  // unless coordinator override reason is recorded (BLOCKING).
+  publication_disclosure_check: ({
+    section,
+    ideaForm,
+    categoryMetadata,
+    route,
+    publicationDisclosureOverrideReason,
+  }) => {
+    const effectiveRoute = route ?? ideaForm?.type;
+    if (effectiveRoute !== 'PATENT') return [];
+    if (publicationDisclosureOverrideReason && publicationDisclosureOverrideReason.trim().length > 0) {
+      return [];
+    }
+    const disclosedEntries = (ideaForm?.priorPublicDisclosures ?? []).filter(
+      (e) =>
+        (e.channel === 'PAPER' || e.channel === 'COMPETITION' || e.channel === 'PUBLIC_REPO' || e.channel === 'REPORT' || e.channel === 'POSTER') &&
+        Boolean(e.date && /^\d{4}-\d{2}-\d{2}$/.test(e.date))
+    );
+    const plannedPubDate =
+      ideaForm?.plannedPublicationDate ||
+      (typeof categoryMetadata?.publicationDate === 'string' ? categoryMetadata.publicationDate : '');
+    const pubStatus = String(categoryMetadata?.publicationStatus ?? 'none');
+    const hasPubPlan = Boolean(plannedPubDate && /^\d{4}-\d{2}-\d{2}$/.test(plannedPubDate));
+
+    if (disclosedEntries.length > 0 || (hasPubPlan && pubStatus !== 'none')) {
+      return [
+        {
+          validator: 'publication_disclosure_check',
+          sectionKey: section.key,
+          severity: 'BLOCKING',
+          message:
+            'A prior/planned publication or competition date exists for this patent route. India has no general grace period for disclosure (only narrow s.31 cases). Record an IPR Coordinator override reason to proceed.',
+        },
+      ];
+    }
+    return [];
+  },
+
+  // Software: requires third-party / open-source component declaration (BLOCKING).
+  third_party_components_declared: ({ section, value, categoryMetadata }) => {
+    const metaValue = String(categoryMetadata?.thirdPartyComponents ?? '').trim();
+    const draftValue = value.replace(/<[^>]+>/g, '').trim();
+    if (metaValue.length > 0 || draftValue.length > 0) return [];
+    return [
+      {
+        validator: 'third_party_components_declared',
+        sectionKey: section.key,
+        severity: 'BLOCKING',
+        message: 'Software drafts must declare third-party / open-source components (or explicitly state "None").',
+      },
+    ];
+  },
 };
 
 export function validateDraftAgainstTemplate(params: {
@@ -373,6 +532,11 @@ export function validateDraftAgainstTemplate(params: {
   ideaForm?: IdeaFormData;
   hasAuthorNoc?: boolean;
   applicantType?: 'STUDENT' | 'INSTITUTE' | 'JOINT';
+  projectCategory?: ProjectCategory;
+  categoryMetadata?: Record<string, unknown>;
+  route?: IprType;
+  similarityThresholdPct?: number | null;
+  publicationDisclosureOverrideReason?: string | null;
 }): ValidationResult {
   const issues: ValidationIssue[] = [];
   const counts: Record<string, { words: number; chars: number }> = {};
@@ -407,6 +571,11 @@ export function validateDraftAgainstTemplate(params: {
           ideaForm: params.ideaForm,
           hasAuthorNoc: params.hasAuthorNoc,
           applicantType: params.applicantType,
+          projectCategory: params.projectCategory,
+          categoryMetadata: params.categoryMetadata,
+          route: params.route,
+          similarityThresholdPct: params.similarityThresholdPct,
+          publicationDisclosureOverrideReason: params.publicationDisclosureOverrideReason,
         })
       );
     }

@@ -8,7 +8,10 @@ import { allow, PolicyResource } from '../policy/policy';
 import { createCoreContainer } from '../container';
 import { Role, SessionActor } from '../types';
 
-function makeActor(role: Role, opts?: { projectRole?: 'OWNER' | 'CONTRIBUTOR' | 'VIEWER' | 'MENTOR'; assigned?: boolean; hasGrant?: boolean; mfa?: boolean }): SessionActor {
+function makeActor(
+  role: Role,
+  opts?: { projectRole?: 'OWNER' | 'CONTRIBUTOR' | 'VIEWER' | 'MENTOR'; assigned?: boolean; hasGrant?: boolean; mfa?: boolean }
+): SessionActor {
   const userId = `u-test-${role.toLowerCase()}`;
   const isProjectRole = role === 'STUDENT_OWNER' || role === 'TEAM_MEMBER' || role === 'FACULTY_MENTOR';
   return {
@@ -21,7 +24,8 @@ function makeActor(role: Role, opts?: { projectRole?: 'OWNER' | 'CONTRIBUTOR' | 
       email: `${role.toLowerCase()}@college.ac.in`,
       name: role,
       initials: role.slice(0, 2),
-      departmentId: 'dept-cse',
+      programmeId: 'prog-mca',
+      departmentId: 'dept-ca',
       status: 'ACTIVE',
       dobBand: '18_PLUS',
       isExternal: false,
@@ -40,8 +44,20 @@ function makeActor(role: Role, opts?: { projectRole?: 'OWNER' | 'CONTRIBUTOR' | 
             createdBy: 'system',
             userId,
             role,
-            scopeType: role === 'INNOVATION_HEAD' ? 'DEPARTMENT' : 'INSTITUTE',
-            scopeId: role === 'INNOVATION_HEAD' ? 'dept-cse' : 'inst-1',
+            scopeType:
+              role === 'INNOVATION_HEAD'
+                ? 'PROGRAMME'
+                : role === 'VERTICAL_LEAD'
+                ? 'VERTICAL'
+                : 'INSTITUTE',
+            scopeId:
+              role === 'INNOVATION_HEAD'
+                ? 'prog-mca'
+                : role === 'VERTICAL_LEAD'
+                ? 'STARTUP'
+                : 'inst-1',
+            programmeId: role === 'INNOVATION_HEAD' ? 'prog-mca' : null,
+            verticalId: role === 'VERTICAL_LEAD' ? 'STARTUP' : null,
             startsOn: '2026-09-01',
             endsOn: '2027-08-31',
             grantedBy: 'system',
@@ -74,6 +90,36 @@ function makeActor(role: Role, opts?: { projectRole?: 'OWNER' | 'CONTRIBUTOR' | 
             reason: 'Explicit test grant',
             isBreakGlass: false,
           },
+          {
+            id: 'grant-ua-read',
+            instituteId: 'inst-1',
+            createdAt: '2026-11-19T00:00:00.000Z',
+            updatedAt: '2026-11-19T00:00:00.000Z',
+            createdBy: 'system',
+            granteeId: userId,
+            resourceType: 'UNDERSTANDING_RUN',
+            resourceId: 'run-1',
+            permission: 'understanding.read_detail',
+            expiresAt: '2027-08-31T23:59:59.000Z',
+            grantedBy: 'system',
+            reason: 'Explicit understanding read grant',
+            isBreakGlass: false,
+          },
+          {
+            id: 'grant-ua-export',
+            instituteId: 'inst-1',
+            createdAt: '2026-11-19T00:00:00.000Z',
+            updatedAt: '2026-11-19T00:00:00.000Z',
+            createdBy: 'system',
+            granteeId: userId,
+            resourceType: 'UNDERSTANDING_RUN',
+            resourceId: 'run-1',
+            permission: 'understanding.export',
+            expiresAt: '2027-08-31T23:59:59.000Z',
+            grantedBy: 'system',
+            reason: 'Explicit understanding export grant',
+            isBreakGlass: false,
+          },
         ]
       : [],
     mfaClaim: opts?.mfa ?? true,
@@ -82,11 +128,13 @@ function makeActor(role: Role, opts?: { projectRole?: 'OWNER' | 'CONTRIBUTOR' | 
   };
 }
 
-describe('PRD §3 Permission Matrix (every cell positive & negative)', () => {
+describe('Permission Matrix (11 roles × 25 capabilities)', () => {
   const capabilities = Object.keys(PERMISSION_MATRIX) as Capability[];
 
-  it('covers all 10 roles across all 11 capabilities', () => {
-    expect(ALL_ROLES).toHaveLength(10);
+  it('covers all 11 roles across all 25 capabilities', () => {
+    expect(ALL_ROLES).toHaveLength(11);
+    expect(capabilities).toHaveLength(25);
+    expect(ALL_ROLES).toContain('VERTICAL_LEAD');
     for (const cap of capabilities) {
       for (const role of ALL_ROLES) {
         expect(PERMISSION_MATRIX[cap][role]).toBeDefined();
@@ -98,19 +146,42 @@ describe('PRD §3 Permission Matrix (every cell positive & negative)', () => {
     for (const role of ALL_ROLES) {
       const expected = PERMISSION_MATRIX[cap][role];
       it(`${cap} × ${role} => ${expected}`, () => {
+        const needsExplicitGrant =
+          (role === 'IP_EXPERT' && (cap === 'ipr.draft.read' || cap === 'ipr.stage.review_approve' || cap === 'understanding.detail.view')) ||
+          (role === 'IPR_COORDINATOR' && (cap === 'understanding.detail.view' || cap === 'understanding.export'));
         const actor = makeActor(role, {
           assigned: role === 'IP_EXPERT',
-          hasGrant: role === 'IP_EXPERT' && (cap === 'ipr.draft.read' || cap === 'ipr.stage.review_approve'),
+          hasGrant: needsExplicitGrant,
         });
+        const resourceType: PolicyResource['resourceType'] =
+          cap === 'understanding.config.manage'
+            ? 'CONFIG'
+            : cap === 'understanding.detail.view' || cap === 'understanding.export'
+              ? 'UNDERSTANDING_RUN'
+              : cap.startsWith('ipr.')
+                ? 'IPR_REQUEST'
+                : 'PROJECT';
+        const resourceId =
+          resourceType === 'UNDERSTANDING_RUN'
+            ? 'run-1'
+            : resourceType === 'IPR_REQUEST'
+              ? 'ipr-1'
+              : 'proj-1';
         const resource: PolicyResource = {
           instituteId: 'inst-1',
-          departmentId: 'dept-cse',
+          programmeId: 'prog-mca',
+          coProgrammeIds: ['prog-pgdm'],
+          departmentId: 'dept-ca',
           themeId: 'theme-1',
+          verticals: ['STARTUP'],
+          category: cap.startsWith('understanding.') ? 'SOFTWARE' : 'HARDWARE',
           projectId: 'proj-1',
           assignedExpertId: role === 'IP_EXPERT' ? actor.user.id : 'other-expert',
-          resourceType: cap.startsWith('ipr.') ? 'IPR_REQUEST' : 'PROJECT',
-          resourceId: cap.startsWith('ipr.') ? 'ipr-1' : 'proj-1',
+          resourceType,
+          resourceId,
           ipHold: false,
+          iprLinked: true,
+          shareCheckInSummaryWithHeads: true,
           archived: false,
           locked: false,
         };
@@ -125,33 +196,43 @@ describe('PRD §3 Permission Matrix (every cell positive & negative)', () => {
     }
   }
 
-  it('denies monitoring roles IPR draft read at service layer without explicit grant', async () => {
+  it('denies monitoring roles (incl. VERTICAL_LEAD) IPR draft read at service layer without explicit grant', async () => {
     const core = createCoreContainer({ adapterMode: 'IN_MEMORY' });
     await core.ready;
     const convener = await core.auth.buildActor('u-convener', true);
-    const req = await core.ipr.getRequestById(convener, 'ipr-pat-d1');
+    const req = await core.ipr.getRequestById(convener, 'ipr-hw-coldchain-pat');
     expect(req.ideaForm.problem).toContain('[Protected');
     expect(req.dossierHtml).toBeNull();
+
+    const startupLead = await core.auth.buildActor('u-lead-startup', true);
+    // proj-coldchain is co-programme PGDM + secondaryVertical STARTUP, so metadata is visible REDACTED only
+    const startupInScope = await core.ipr.getRequestById(startupLead, 'ipr-hw-coldchain-pat');
+    expect(startupInScope.ideaForm.problem).toContain('[Protected');
+    expect(startupInScope.dossierHtml).toBeNull();
+    // proj-hw-queue is BCA + INNOVATION (out of scope for STARTUP lead)
+    await expect(core.ipr.getRequestById(startupLead, 'ipr-hw-queue-d2')).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+    });
   });
 
   it('allows SUPER_ADMIN IPR draft read ONLY after creating an audited break-glass grant', async () => {
     const core = createCoreContainer({ adapterMode: 'IN_MEMORY' });
     await core.ready;
     const superAdmin = await core.auth.buildActor('u-super', true);
-    const redacted = await core.ipr.getRequestById(superAdmin, 'ipr-pat-d1');
+    const redacted = await core.ipr.getRequestById(superAdmin, 'ipr-hw-coldchain-pat');
     expect(redacted.ideaForm.problem).toContain('[Protected');
 
     await core.admin.createBreakGlassGrant({
       actor: superAdmin,
       resourceType: 'IPR_REQUEST',
-      resourceId: 'ipr-pat-d1',
+      resourceId: 'ipr-hw-coldchain-pat',
       permission: 'ipr.draft.read',
       reason: 'Emergency integrity verification approved by Convener',
       ttlHours: 2,
     });
 
     const refreshed = await core.auth.buildActor('u-super', true);
-    const full = await core.ipr.getRequestById(refreshed, 'ipr-pat-d1');
+    const full = await core.ipr.getRequestById(refreshed, 'ipr-hw-coldchain-pat');
     expect(full.ideaForm.problem).not.toContain('[Protected');
 
     const convenerNotifs = await core.notifications.listForUser('u-convener');

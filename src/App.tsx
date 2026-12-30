@@ -1,36 +1,65 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
-import { FirebaseProvider } from './context/FirebaseContext';
+import { FirebaseProvider, useFirebase } from './context/FirebaseContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AppShell } from './components/AppShell';
 import { ToastContainer } from './components/ToastContainer';
-import { SignInPage } from './pages/SignInPage';
-import { StudentHomePage } from './pages/StudentHomePage';
-import { ProjectWorkspacePage } from './pages/ProjectWorkspacePage';
-import { IPRRequestPage } from './pages/IPRRequestPage';
-import { PatentDraftEditorPage } from './pages/PatentDraftEditorPage';
-import { ExpertReviewerPage } from './pages/ExpertReviewerPage';
-import { ApprovalsQueuePage } from './pages/ApprovalsQueuePage';
-import { ConvenerDashboardPage } from './pages/ConvenerDashboardPage';
-import { AuditLogPage } from './pages/AuditLogPage';
-import { PublicShowcasePage } from './pages/PublicShowcasePage';
-import { GovernancePage } from './pages/GovernancePage';
-import { DesignSystemPage } from './pages/DesignSystemPage';
-import { SettingsPage } from './pages/SettingsPage';
+
+const SignInPage = lazy(() => import('./pages/SignInPage').then((m) => ({ default: m.SignInPage })));
+const StudentHomePage = lazy(() => import('./pages/StudentHomePage').then((m) => ({ default: m.StudentHomePage })));
+const ProjectWorkspacePage = lazy(() => import('./pages/ProjectWorkspacePage').then((m) => ({ default: m.ProjectWorkspacePage })));
+const IPRRequestPage = lazy(() => import('./pages/IPRRequestPage').then((m) => ({ default: m.IPRRequestPage })));
+const PatentDraftEditorPage = lazy(() => import('./pages/PatentDraftEditorPage').then((m) => ({ default: m.PatentDraftEditorPage })));
+const ExpertReviewerPage = lazy(() => import('./pages/ExpertReviewerPage').then((m) => ({ default: m.ExpertReviewerPage })));
+const ApprovalsQueuePage = lazy(() => import('./pages/ApprovalsQueuePage').then((m) => ({ default: m.ApprovalsQueuePage })));
+const ConvenerDashboardPage = lazy(() => import('./pages/ConvenerDashboardPage').then((m) => ({ default: m.ConvenerDashboardPage })));
+const AuditLogPage = lazy(() => import('./pages/AuditLogPage').then((m) => ({ default: m.AuditLogPage })));
+const PublicShowcasePage = lazy(() => import('./pages/PublicShowcasePage').then((m) => ({ default: m.PublicShowcasePage })));
+const GovernancePage = lazy(() => import('./pages/GovernancePage').then((m) => ({ default: m.GovernancePage })));
+const DesignSystemPage = lazy(() => import('./pages/DesignSystemPage').then((m) => ({ default: m.DesignSystemPage })));
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
+const MonitoringPage = lazy(() => import('./pages/MonitoringPage').then((m) => ({ default: m.MonitoringPage })));
+const UnderstandingPage = lazy(() => import('./pages/UnderstandingPage').then((m) => ({ default: m.UnderstandingPage })));
+
+const RouteFallback: React.FC = () => (
+  <div className="min-h-[50vh] flex items-center justify-center p-8">
+    <div className="flex items-center gap-3 text-ink-muted dark:text-dark-on-surface-variant font-mono text-xs">
+      <span className="w-2.5 h-2.5 rounded-full bg-electric-violet animate-pulse" />
+      <span>Loading workspace...</span>
+    </div>
+  </div>
+);
 
 const AppRoutes: React.FC = () => {
   const { route } = useApp();
+  const { authReady, firebaseUser } = useFirebase();
 
-  if (route === 'signin') {
-    return <SignInPage />;
+  if (route === 'showcase') {
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <PublicShowcasePage />
+      </Suspense>
+    );
+  }
+
+  if (!authReady) {
+    return <RouteFallback />;
+  }
+
+  if (!firebaseUser || route === 'signin') {
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <SignInPage />
+      </Suspense>
+    );
   }
 
   if (route === 'editor') {
-    return <PatentDraftEditorPage />;
-  }
-
-  if (route === 'showcase') {
-    return <PublicShowcasePage />;
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <PatentDraftEditorPage />
+      </Suspense>
+    );
   }
 
   let page: React.ReactNode;
@@ -68,12 +97,22 @@ const AppRoutes: React.FC = () => {
     case 'settings':
       page = <SettingsPage />;
       break;
+    case 'monitoring':
+      page = <MonitoringPage />;
+      break;
+    case 'understanding':
+      page = <UnderstandingPage />;
+      break;
     default:
-      page = <StudentHomePage />;
+      page = <ConvenerDashboardPage />;
       break;
   }
 
-  return <AppShell>{page}</AppShell>;
+  return (
+    <AppShell>
+      <Suspense fallback={<RouteFallback />}>{page}</Suspense>
+    </AppShell>
+  );
 };
 
 export default function App() {

@@ -1,0 +1,17 @@
+{
+  "version": "alias-variant-0.9",
+  "synthetic": true,
+  "entities": [
+    { "id": "py_ingest", "type": "source_file", "filePath": "pipeline/ingest.py", "label": "ingest.py", "description": "Loads mandi CSV snapshots." },
+    { "id": "py_clean", "type": "module", "filePath": "pipeline/clean.py", "label": "clean.py", "description": "Normalises price units and drops outliers." },
+    { "id": "py_feat", "type": "func", "filePath": "pipeline/features.py", "label": "build_features", "description": "Computes rolling 7-day averages." },
+    { "id": "py_model", "type": "class", "filePath": "models/forecaster.py", "label": "PriceForecaster", "description": "Trains lightweight regression model." },
+    { "id": "py_db", "type": "table", "filePath": "db/prices.sql", "label": "mandi_prices", "description": "Time-series price storage." }
+  ],
+  "links": [
+    { "source": "py_ingest", "target": "py_clean", "relation": "imports" },
+    { "source": "py_clean", "target": "py_feat", "relation": "calls" },
+    { "source": "py_feat", "target": "py_model", "relation": "depends_on" },
+    { "source": "py_ingest", "target": "py_db", "relation": "queries" }
+  ]
+}

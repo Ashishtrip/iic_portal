@@ -1,6 +1,7 @@
 // Module B: IPR Filing Workflow Service (B1–B12).
 // Starting a request atomically forces project.ipHold=true & visibility=PRIVATE.
 
+import { ActivityService } from '../../activity/activityService';
 import { canonicalJson, generateUuid, sha256String } from '../../crypto';
 import { AppError } from '../../errors';
 import { DomainEventBus } from '../../events';
@@ -20,14 +21,18 @@ import {
   IprRequest,
   IprReview,
   IprType,
+  IprWorkKind,
   PostFilingStatus,
   PriorArtRecord,
+  Project,
+  ProjectCategory,
   SessionActor,
   TriageOutcome,
   ValidationResult,
 } from '../../types';
 import { computeDeadlinesForTrigger, suggestFeeSchedule } from './deadlineFeeEngine';
 import { generateFilingDossier } from './dossierGenerator';
+import { RoutingEngine } from './routingEngine';
 import {
   diffDraftVersions,
   findTransitionRule,
@@ -41,6 +46,8 @@ export interface TransitionPayload {
   comment?: string;
   reason?: string;
   triageOutcome?: TriageOutcome;
+  routingOverrideReason?: string;
+  publicationDisclosureOverrideReason?: string;
   expertId?: string;
   applicantType?: ApplicantType;
   checklistJson?: Record<string, boolean>;
@@ -49,15 +56,51 @@ export interface TransitionPayload {
   postFilingStatus?: PostFilingStatus;
 }
 
+function iprToPolicyResource(req: IprRequest, project?: Project | null, extra?: { locked?: boolean; resourceType?: 'PROJECT' | 'IPR_REQUEST' | 'IPR_DRAFT'; resourceId?: string }) {
+  return {
+    instituteId: req.instituteId,
+    programmeId: req.programmeId ?? project?.programmeId,
+    coProgrammeIds: project?.coProgrammeIds ?? [],
+    verticals: project
+      ? [project.primaryVertical, ...(project.secondaryVerticals ?? [])].filter(Boolean)
+      : ['IPR'],
+    category: req.category ?? project?.category,
+    departmentId: req.departmentId,
+    themeId: req.themeId,
+    projectId: req.projectId,
+    assignedExpertId: req.expertId,
+    locked: extra?.locked,
+    resourceType: extra?.resourceType ?? 'IPR_REQUEST',
+    resourceId: extra?.resourceId ?? req.id,
+  };
+}
+
+function deriveWorkKind(category: ProjectCategory, requested?: IprWorkKind): IprWorkKind {
+  if (requested) return requested;
+  if (category === 'HARDWARE') return 'HARDWARE_DEVICE';
+  if (category === 'THESIS_WHITE_PAPER') return 'LITERARY_WORK';
+  return 'SOFTWARE_CODE';
+}
+
 export class IprService {
+  private readonly routing: RoutingEngine;
+  private activityService: ActivityService | null = null;
+
   constructor(
     private readonly repos: RepositoryBundle,
     private readonly templates: TemplateEngine,
     private readonly notifications: NotificationService,
     private readonly uow: UnitOfWork,
     private readonly events: DomainEventBus,
-    private readonly clock: () => Date = () => new Date()
-  ) {}
+    private readonly clock: () => Date = () => new Date(),
+    routingEngine?: RoutingEngine
+  ) {
+    this.routing = routingEngine ?? new RoutingEngine(repos);
+  }
+
+  setActivityService(activity: ActivityService): void {
+    this.activityService = activity;
+  }
 
   private async computeDraftManifestHash(contentJson: Record<string, string>, figures: DraftFigure[]): Promise<string> {
     return sha256String(
@@ -68,11 +111,14 @@ export class IprService {
     );
   }
 
-  // B1 & A6: Create IPR request -> atomically sets project.ipHold=true & visibility=PRIVATE.
+  // B1 & A6: Create IPR request -> atomically sets project.ipHold=true, visibility=PRIVATE,
+  // auto-adds 'IPR' secondary vertical, and records routing recommendation + screening flags.
+  // Supports MULTIPLE IPR requests per project sharing IP Hold.
   async createIprRequest(params: {
     actor: SessionActor;
     projectId: string;
     type: IprType;
+    workKind?: IprWorkKind;
     ideaForm: IdeaFormData;
     inventors?: Array<{ userId?: string; externalName?: string; externalEmail?: string; contribution: string }>;
     idempotencyKey?: string;
@@ -82,6 +128,10 @@ export class IprService {
 
     const decision = allow(params.actor, 'ipr.request.start', {
       instituteId: project.instituteId,
+      programmeId: project.programmeId,
+      coProgrammeIds: project.coProgrammeIds ?? [],
+      verticals: [project.primaryVertical, ...(project.secondaryVerticals ?? [])].filter(Boolean),
+      category: project.category,
       departmentId: project.departmentId,
       themeId: project.themeId,
       projectId: project.id,
@@ -89,10 +139,17 @@ export class IprService {
     });
     if (!decision.allowed) throw new AppError('NOT_FOUND', 'Project not found or action not permitted.');
 
-    const template = await this.templates.getLatestPublished(params.type, 1);
+    const template = await this.templates.getLatestPublished(params.type, 1, project.category);
     if (!template) {
       throw new AppError('CONFLICT', `No published Draft 1 template available for ${params.type}.`);
     }
+
+    const routingEval = await this.routing.evaluateIdeaRouting({
+      instituteId: project.instituteId,
+      category: project.category,
+      ideaForm: params.ideaForm,
+      categoryMetadata: project.categoryMetadata,
+    });
 
     const { result } = await this.uow.run({
       actor: params.actor,
@@ -105,7 +162,11 @@ export class IprService {
         const code = `IIC-2026-${codePrefix}-${String(existing.length + 101).padStart(3, '0')}`;
 
         const disclosureFlagged =
-          params.ideaForm.hasPriorDisclosure || params.ideaForm.priorPublicDisclosures.length > 0;
+          params.ideaForm.hasPriorDisclosure ||
+          params.ideaForm.priorPublicDisclosures.length > 0 ||
+          Boolean(params.ideaForm.plannedPublicationDate);
+
+        const workKind = deriveWorkKind(project.category, params.workKind ?? params.ideaForm.workKind);
 
         const request: IprRequest = {
           id: generateUuid(),
@@ -115,21 +176,33 @@ export class IprService {
           createdBy: params.actor.user.id,
           code,
           projectId: project.id,
+          programmeId: project.programmeId,
           departmentId: project.departmentId,
           themeId: project.themeId,
+          category: project.category,
           type: params.type,
+          route: params.type,
+          workKind,
+          routingRecommendation: routingEval.recommendedRoute,
+          routingScreeningFlags: routingEval.screeningFlags,
+          routingOverrideReason: null,
+          publicationDisclosureOverrideReason: null,
           triageOutcome: null,
           stage: 'DRAFT_IDEA',
           status: 'OPEN',
           applicantType: params.ideaForm.applicantTypeRequest,
           templateVersionId: template.id,
           expertId: null,
+          expertMatchWarning: null,
           officialNumber: null,
           filedOn: null,
           postFilingStatus: null,
           holdReason: null,
+          ipHoldReleasedIndividually: false,
+          ipHoldReleaseNumber: null,
           ideaForm: {
             ...params.ideaForm,
+            workKind,
             title: params.ideaForm.title.trim() || project.title,
           },
           disclosureFlagged,
@@ -143,10 +216,16 @@ export class IprService {
 
         await this.repos.iprRequests.insert(request);
 
-        // Enforce IP HOLD + force PRIVATE inside the SAME transaction!
+        // Enforce IP HOLD + force PRIVATE + auto-add 'IPR' vertical inside the SAME transaction!
         const beforeVis = project.visibility;
+        const nextSecondary =
+          project.primaryVertical === 'IPR' || (project.secondaryVerticals ?? []).includes('IPR')
+            ? project.secondaryVerticals ?? []
+            : [...(project.secondaryVerticals ?? []), 'IPR'];
+
         await this.repos.projects.update({
           ...project,
+          secondaryVerticals: nextSecondary,
           ipHold: true,
           visibility: 'PRIVATE',
           showcaseSnapshot: null,
@@ -200,7 +279,12 @@ export class IprService {
             before: { visibility: beforeVis, ipHold: project.ipHold },
             after: {
               projectId: project.id,
-              departmentId: project.departmentId,
+              programmeId: project.programmeId,
+              category: project.category,
+              route: request.route,
+              workKind: request.workKind,
+              routingRecommendation: request.routingRecommendation,
+              routingScreeningFlags: request.routingScreeningFlags,
               ipHold: true,
               visibility: 'PRIVATE',
               disclosureFlagged,
@@ -226,24 +310,10 @@ export class IprService {
     const req = await this.repos.iprRequests.getById(requestId);
     if (!req) throw new AppError('NOT_FOUND', 'IPR request not found.');
 
-    const projectDecision = allow(actor, 'project.dashboard.view', {
-      instituteId: req.instituteId,
-      departmentId: req.departmentId,
-      themeId: req.themeId,
-      projectId: req.projectId,
-      assignedExpertId: req.expertId,
-      resourceType: 'IPR_REQUEST',
-      resourceId: req.id,
-    });
-    const draftDecision = allow(actor, 'ipr.draft.read', {
-      instituteId: req.instituteId,
-      departmentId: req.departmentId,
-      themeId: req.themeId,
-      projectId: req.projectId,
-      assignedExpertId: req.expertId,
-      resourceType: 'IPR_REQUEST',
-      resourceId: req.id,
-    });
+    const project = await this.repos.projects.getById(req.projectId);
+    const res = iprToPolicyResource(req, project);
+    const projectDecision = allow(actor, 'project.dashboard.view', res);
+    const draftDecision = allow(actor, 'ipr.draft.read', res);
     const isAssignedExpert = req.expertId === actor.user.id;
 
     if (!projectDecision.allowed && !draftDecision.allowed && !isAssignedExpert) {
@@ -289,33 +359,29 @@ export class IprService {
 
   async listRequestsPipeline(actor: SessionActor): Promise<IprRequest[]> {
     const all = await this.repos.iprRequests.list();
+    const projects = await this.repos.projects.list();
+    const projectMap = new Map(projects.map((p) => [p.id, p]));
+
     const visible = all.filter((req) => {
       if (req.instituteId !== actor.user.instituteId) return false;
-      // Students NEVER see other students' IPR records, even in the same department.
+      // Students NEVER see other students' IPR records, even in the same programme.
       if (actor.projectRoles[req.projectId]) return true;
       if (req.expertId === actor.user.id) return true;
-      const canDash = allow(actor, 'project.dashboard.view', {
-        instituteId: req.instituteId,
-        departmentId: req.departmentId,
-        themeId: req.themeId,
-        projectId: req.projectId,
-        resourceType: 'IPR_REQUEST',
-        resourceId: req.id,
-      }).allowed;
+      const canDash = allow(
+        actor,
+        'project.dashboard.view',
+        iprToPolicyResource(req, projectMap.get(req.projectId))
+      ).allowed;
       return canDash;
     });
 
     // Redact draft/idea content for callers without explicit grant.
     return visible.map((req) => {
-      const canReadDraft = allow(actor, 'ipr.draft.read', {
-        instituteId: req.instituteId,
-        departmentId: req.departmentId,
-        themeId: req.themeId,
-        projectId: req.projectId,
-        assignedExpertId: req.expertId,
-        resourceType: 'IPR_REQUEST',
-        resourceId: req.id,
-      }).allowed;
+      const canReadDraft = allow(
+        actor,
+        'ipr.draft.read',
+        iprToPolicyResource(req, projectMap.get(req.projectId))
+      ).allowed;
       if (canReadDraft) return req;
       return {
         ...req,
@@ -334,19 +400,16 @@ export class IprService {
   async saveIdeaForm(actor: SessionActor, requestId: string, ideaForm: IdeaFormData): Promise<IprRequest> {
     const req = await this.repos.iprRequests.getById(requestId);
     if (!req) throw new AppError('NOT_FOUND', 'IPR request not found.');
-    const dec = allow(actor, 'ipr.draft.write', {
-      instituteId: req.instituteId,
-      departmentId: req.departmentId,
-      themeId: req.themeId,
-      projectId: req.projectId,
-      resourceType: 'IPR_REQUEST',
-      resourceId: req.id,
-    });
+    const project = await this.repos.projects.getById(req.projectId);
+    const dec = allow(actor, 'ipr.draft.write', iprToPolicyResource(req, project));
     if (!dec.allowed) throw new AppError('NOT_FOUND', 'IPR request not found.');
     if (req.stage !== 'DRAFT_IDEA' && req.stage !== 'IDEA_RETURNED') {
       throw new AppError('INVALID_TRANSITION', 'Idea form can only be edited in DRAFT_IDEA or IDEA_RETURNED stage.');
     }
-    const disclosureFlagged = ideaForm.hasPriorDisclosure || ideaForm.priorPublicDisclosures.length > 0;
+    const disclosureFlagged =
+      ideaForm.hasPriorDisclosure ||
+      ideaForm.priorPublicDisclosures.length > 0 ||
+      Boolean(ideaForm.plannedPublicationDate);
     return this.repos.iprRequests.update({
       ...req,
       ideaForm,
@@ -359,14 +422,8 @@ export class IprService {
   async setPriorArtRecord(actor: SessionActor, requestId: string, priorArt: PriorArtRecord): Promise<IprRequest> {
     const req = await this.repos.iprRequests.getById(requestId);
     if (!req) throw new AppError('NOT_FOUND', 'IPR request not found.');
-    const dec = allow(actor, 'ipr.draft.write', {
-      instituteId: req.instituteId,
-      departmentId: req.departmentId,
-      themeId: req.themeId,
-      projectId: req.projectId,
-      resourceType: 'IPR_REQUEST',
-      resourceId: req.id,
-    });
+    const project = await this.repos.projects.getById(req.projectId);
+    const dec = allow(actor, 'ipr.draft.write', iprToPolicyResource(req, project));
     if (!dec.allowed) throw new AppError('NOT_FOUND', 'IPR request not found.');
     return this.repos.iprRequests.update({
       ...req,
@@ -378,32 +435,18 @@ export class IprService {
   async getOrCreateWorkingDraft(actor: SessionActor, requestId: string, draftNo: 1 | 2): Promise<IprDraft> {
     const req = await this.repos.iprRequests.getById(requestId);
     if (!req) throw new AppError('NOT_FOUND', 'IPR request not found.');
-    const canRead = allow(actor, 'ipr.draft.read', {
-      instituteId: req.instituteId,
-      departmentId: req.departmentId,
-      themeId: req.themeId,
-      projectId: req.projectId,
-      assignedExpertId: req.expertId,
-      resourceType: 'IPR_REQUEST',
-      resourceId: req.id,
-    });
+    const project = await this.repos.projects.getById(req.projectId);
+    const canRead = allow(actor, 'ipr.draft.read', iprToPolicyResource(req, project));
     if (!canRead.allowed) throw new AppError('NOT_FOUND', 'IPR draft not found.');
 
     const existing = (await this.repos.iprDrafts.listByRequest(requestId)).filter((d) => d.draftNo === draftNo);
     const unlocked = existing.find((d) => !d.locked);
     if (unlocked) return unlocked;
-    if (existing.length > 0 && !allow(actor, 'ipr.draft.write', {
-      instituteId: req.instituteId,
-      departmentId: req.departmentId,
-      themeId: req.themeId,
-      projectId: req.projectId,
-      resourceType: 'IPR_REQUEST',
-      resourceId: req.id,
-    }).allowed) {
+    if (existing.length > 0 && !allow(actor, 'ipr.draft.write', iprToPolicyResource(req, project)).allowed) {
       return existing[0];
     }
 
-    const template = await this.templates.getLatestPublished(req.type, draftNo);
+    const template = await this.templates.getLatestPublished(req.type, draftNo, req.category);
     if (!template) {
       throw new AppError('CONFLICT', `No published Draft ${draftNo} template found for ${req.type}.`);
     }
@@ -452,15 +495,16 @@ export class IprService {
     const req = await this.repos.iprRequests.getById(draft.requestId);
     if (!req) throw new AppError('NOT_FOUND', 'IPR request not found.');
 
-    const decision = allow(params.actor, 'ipr.draft.write', {
-      instituteId: req.instituteId,
-      departmentId: req.departmentId,
-      themeId: req.themeId,
-      projectId: req.projectId,
-      resourceType: 'IPR_DRAFT',
-      resourceId: draft.id,
-      locked: draft.locked,
-    });
+    const project = await this.repos.projects.getById(req.projectId);
+    const decision = allow(
+      params.actor,
+      'ipr.draft.write',
+      iprToPolicyResource(req, project, {
+        locked: draft.locked,
+        resourceType: 'IPR_DRAFT',
+        resourceId: draft.id,
+      })
+    );
     if (!decision.allowed) {
       if (draft.locked) throw new AppError('IMMUTABLE_RECORD', 'Draft is locked and immutable.');
       throw new AppError('NOT_FOUND', 'Draft not found.');
@@ -486,20 +530,14 @@ export class IprService {
     if (!draft) throw new AppError('NOT_FOUND', 'Draft not found.');
     const req = await this.repos.iprRequests.getById(draft.requestId);
     if (!req) throw new AppError('NOT_FOUND', 'IPR request not found.');
-    const canRead = allow(actor, 'ipr.draft.read', {
-      instituteId: req.instituteId,
-      departmentId: req.departmentId,
-      themeId: req.themeId,
-      projectId: req.projectId,
-      assignedExpertId: req.expertId,
-      resourceType: 'IPR_REQUEST',
-      resourceId: req.id,
-    });
+    const project = await this.repos.projects.getById(req.projectId);
+    const canRead = allow(actor, 'ipr.draft.read', iprToPolicyResource(req, project));
     if (!canRead.allowed) throw new AppError('NOT_FOUND', 'Draft not found.');
 
     const template = await this.repos.templateVersions.getById(draft.templateVersionId);
     if (!template) throw new AppError('NOT_FOUND', 'Pinned template version not found.');
 
+    const institute = await this.repos.institutes.getById(req.instituteId);
     const hasAuthorNoc =
       draft.draftNo === 1
         ? true
@@ -512,6 +550,11 @@ export class IprService {
       ideaForm: req.ideaForm,
       hasAuthorNoc,
       applicantType: req.applicantType,
+      projectCategory: req.category,
+      categoryMetadata: project?.categoryMetadata,
+      route: req.route ?? req.type,
+      similarityThresholdPct: institute?.similarityThresholdPct ?? null,
+      publicationDisclosureOverrideReason: req.publicationDisclosureOverrideReason,
     });
 
     if (!draft.locked) {
@@ -703,8 +746,47 @@ export class IprService {
               'Approving an idea requires triageOutcome, assigned expertId, and applicantType.'
             );
           }
+
+          // Coordinator route override tracking (audit-logged when differing from recommendation).
+          if (
+            (payload.triageOutcome === 'PATENT' || payload.triageOutcome === 'COPYRIGHT') &&
+            req.routingRecommendation &&
+            payload.triageOutcome !== req.routingRecommendation
+          ) {
+            if (!payload.routingOverrideReason?.trim()) {
+              throw new AppError(
+                'VALIDATION_FAILED',
+                `Overriding recommended route ${req.routingRecommendation} to ${payload.triageOutcome} requires routingOverrideReason.`
+              );
+            }
+            patch.routingOverrideReason = payload.routingOverrideReason.trim();
+            patch.route = payload.triageOutcome;
+            patch.type = payload.triageOutcome;
+          }
+
+          if (payload.publicationDisclosureOverrideReason?.trim()) {
+            patch.publicationDisclosureOverrideReason = payload.publicationDisclosureOverrideReason.trim();
+          }
+
+          // ExpertProfile category matching check (warn if no matching expert exists or assigned expert mismatches).
+          const profiles = (await this.repos.expertProfiles.list()).filter(
+            (p) => p.instituteId === req.instituteId && p.active
+          );
+          const assignedProfile = profiles.find((p) => p.userId === payload.expertId);
+          const matchingAny = profiles.filter((p) => p.categories.includes(req.category));
+          let matchWarning: string | null = null;
+          if (!assignedProfile) {
+            matchWarning = `No ExpertProfile found for assigned reviewer ${payload.expertId} on category ${req.category}.`;
+          } else if (!assignedProfile.categories.includes(req.category)) {
+            matchWarning =
+              matchingAny.length === 0
+                ? `No expert in the institute lists category ${req.category}. Assigned outside domain.`
+                : `Assigned expert does not list category ${req.category} in their ExpertProfile (available matches: ${matchingAny.length}).`;
+          }
+
           patch.triageOutcome = payload.triageOutcome;
           patch.expertId = payload.expertId;
+          patch.expertMatchWarning = matchWarning;
           patch.applicantType = payload.applicantType;
           // Auto-create explicit read/review grant for the assigned IP Expert!
           await this.repos.grants.insert({
@@ -753,6 +835,8 @@ export class IprService {
           }
           const template = await this.repos.templateVersions.getById(draft.templateVersionId);
           if (!template) throw new AppError('NOT_FOUND', 'Draft template missing.');
+          const proj = await this.repos.projects.getById(req.projectId);
+          const inst = await this.repos.institutes.getById(req.instituteId);
           const validation = validateDraftAgainstTemplate({
             template,
             contentJson: draft.contentJson,
@@ -763,6 +847,11 @@ export class IprService {
                 ? true
                 : Boolean(draft.contentJson.author_noc?.trim() || req.applicantType === 'STUDENT'),
             applicantType: req.applicantType,
+            projectCategory: req.category,
+            categoryMetadata: proj?.categoryMetadata,
+            route: req.route ?? req.type,
+            similarityThresholdPct: inst?.similarityThresholdPct ?? null,
+            publicationDisclosureOverrideReason: req.publicationDisclosureOverrideReason,
           });
           if (!validation.passed) {
             throw new AppError(
@@ -919,7 +1008,10 @@ export class IprService {
               stage: updated.stage,
               status: updated.status,
               projectId: updated.projectId,
-              departmentId: updated.departmentId,
+              programmeId: updated.programmeId,
+              route: updated.route,
+              routingOverrideReason: updated.routingOverrideReason,
+              expertMatchWarning: updated.expertMatchWarning ?? null,
               comment: payload.comment ?? payload.reason ?? null,
             },
           },
@@ -956,19 +1048,39 @@ export class IprService {
           refId: result.id,
         });
       }
+      if (this.activityService) {
+        await this.activityService.record({
+          instituteId: result.instituteId,
+          projectId: result.projectId,
+          source: 'PORTAL',
+          type: 'IPR_STAGE_PROGRESS',
+          actorUserId: params.actor.user.id,
+          occurredAt: result.updatedAt,
+          meta: { requestId: result.id, stage: result.stage, type: result.type },
+          externalEventId: `portal:ipr:${result.id}:${result.stage}:${result.updatedAt}`,
+        });
+      }
     }
 
     return { request: result, replayed };
   }
 
-  // A6: Release IP Hold ONLY with official application/diary number by IPR Coordinator.
+  // A6 & §5: Release IP Hold ONLY with official application/diary number by IPR Coordinator.
+  // Multi-IPR rule: project.ipHold clears ONLY when ALL open IPR requests on the project
+  // are either CLOSED/WITHDRAWN OR individually released with their own official number.
   async releaseIpHold(params: {
     actor: SessionActor;
     projectId: string;
+    requestId?: string;
     officialNumber: string;
     approvedByBoard?: boolean;
     idempotencyKey?: string;
-  }): Promise<{ released: boolean; officialNumber: string }> {
+  }): Promise<{
+    released: boolean;
+    projectHoldStillActive: boolean;
+    openUnreleasedRequestIds: string[];
+    officialNumber: string;
+  }> {
     const isCoord = params.actor.roleAssignments.some((a) => a.role === 'IPR_COORDINATOR');
     if (!isCoord && !params.approvedByBoard) {
       throw new AppError('FORBIDDEN', 'Only the IPR Coordinator can release a project from IP Hold.');
@@ -988,30 +1100,140 @@ export class IprService {
       idempotencyKey: params.idempotencyKey,
       execute: async () => {
         const at = nowUtcIso(this.clock);
-        await this.repos.projects.update({
-          ...project,
-          ipHold: false,
-          ipHoldReleasedAt: at,
-          ipHoldReleaseNumber: params.officialNumber.trim(),
-          updatedAt: at,
-        });
+        const officialNo = params.officialNumber.trim();
+        const projectRequests = await this.repos.iprRequests.listByProject(project.id);
+
+        if (params.requestId) {
+          const target = projectRequests.find((r) => r.id === params.requestId);
+          if (!target) throw new AppError('NOT_FOUND', 'IPR request not found on this project.');
+          await this.repos.iprRequests.update({
+            ...target,
+            ipHoldReleasedIndividually: true,
+            ipHoldReleaseNumber: officialNo,
+            officialNumber: target.officialNumber ?? officialNo,
+            updatedAt: at,
+          });
+        } else if (projectRequests.length <= 1 && projectRequests[0]) {
+          // Single-request convenience: mark the lone request released as well.
+          await this.repos.iprRequests.update({
+            ...projectRequests[0],
+            ipHoldReleasedIndividually: true,
+            ipHoldReleaseNumber: officialNo,
+            officialNumber: projectRequests[0].officialNumber ?? officialNo,
+            updatedAt: at,
+          });
+        }
+
+        // Re-check all IPR requests on the project.
+        const refreshed = await this.repos.iprRequests.listByProject(project.id);
+        const openUnreleased = refreshed.filter(
+          (r) =>
+            r.status !== 'CLOSED' &&
+            r.status !== 'WITHDRAWN' &&
+            !r.ipHoldReleasedIndividually
+        );
+
+        const canReleaseProject = openUnreleased.length === 0;
+        if (canReleaseProject) {
+          await this.repos.projects.update({
+            ...project,
+            ipHold: false,
+            ipHoldReleasedAt: at,
+            ipHoldReleaseNumber: officialNo,
+            updatedAt: at,
+          });
+        }
+
         return {
-          result: { released: true, officialNumber: params.officialNumber.trim() },
+          result: {
+            released: canReleaseProject,
+            projectHoldStillActive: !canReleaseProject,
+            openUnreleasedRequestIds: openUnreleased.map((r) => r.id),
+            officialNumber: officialNo,
+          },
           audit: {
-            action: 'RELEASED_IP_HOLD',
+            action: canReleaseProject ? 'RELEASED_IP_HOLD' : 'RELEASED_SINGLE_IPR_HOLD_ENTRY',
             recordType: 'PROJECT',
             recordId: project.id,
             before: { ipHold: project.ipHold },
             after: {
-              ipHold: false,
-              officialNumber: params.officialNumber.trim(),
-              departmentId: project.departmentId,
+              ipHold: !canReleaseProject,
+              requestId: params.requestId ?? null,
+              officialNumber: officialNo,
+              openUnreleasedCount: openUnreleased.length,
+              programmeId: project.programmeId,
             },
           },
         };
       },
     });
     return result;
+  }
+
+  async getReviewerLoadByCategory(actor: SessionActor): Promise<
+    Array<{
+      userId: string;
+      name: string;
+      domains: string[];
+      categories: ProjectCategory[];
+      activeByCategory: Record<ProjectCategory, number>;
+      totalActive: number;
+      maxActiveReviews: number;
+    }>
+  > {
+    const canView =
+      actor.roleAssignments.some(
+        (a) =>
+          a.role === 'IPR_COORDINATOR' ||
+          a.role === 'CONVENER' ||
+          a.role === 'VICE_PRESIDENT' ||
+          a.role === 'PRESIDENT' ||
+          a.role === 'SUPER_ADMIN'
+      );
+    if (!canView) {
+      throw new AppError('FORBIDDEN', 'Only IPR Coordinator or office bearers can view reviewer load.');
+    }
+
+    const profiles = (await this.repos.expertProfiles.list()).filter(
+      (p) => p.instituteId === actor.user.instituteId
+    );
+    const users = await this.repos.users.list();
+    const userMap = new Map(users.map((u) => [u.id, u]));
+    const openReqs = (await this.repos.iprRequests.list()).filter(
+      (r) => r.instituteId === actor.user.instituteId && r.status === 'OPEN'
+    );
+
+    return profiles.map((p) => {
+      const assigned = openReqs.filter((r) => r.expertId === p.userId);
+      const activeByCategory: Record<ProjectCategory, number> = {
+        SOFTWARE: assigned.filter((r) => r.category === 'SOFTWARE').length,
+        HARDWARE: assigned.filter((r) => r.category === 'HARDWARE').length,
+        THESIS_WHITE_PAPER: assigned.filter((r) => r.category === 'THESIS_WHITE_PAPER').length,
+      };
+      return {
+        userId: p.userId,
+        name: userMap.get(p.userId)?.name ?? p.userId,
+        domains: p.domains,
+        categories: p.categories,
+        activeByCategory,
+        totalActive: assigned.length,
+        maxActiveReviews: p.maxActiveReviews,
+      };
+    });
+  }
+
+  async evaluateRouting(params: {
+    actor: SessionActor;
+    category: ProjectCategory;
+    ideaForm?: Partial<IdeaFormData>;
+    categoryMetadata?: Record<string, unknown>;
+  }) {
+    return this.routing.evaluateIdeaRouting({
+      instituteId: params.actor.user.instituteId,
+      category: params.category,
+      ideaForm: params.ideaForm,
+      categoryMetadata: params.categoryMetadata,
+    });
   }
 
   async getDeadlinesAndFees(actor: SessionActor, requestId: string) {

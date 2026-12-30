@@ -1,42 +1,70 @@
 import { AppError } from '../errors';
 import {
+  ActivityEvent,
+  ActivityProfile,
+  AnalysisPolicy,
   Approval,
   AuditEvent,
+  CheckIn,
+  CheckInAmendment,
+  CheckInSchedule,
   Comment,
   ConsentRecord,
+  ContributionSummary,
   DataPrincipalRequest,
   DeadlineRule,
   Department,
   EvidenceExport,
+  ExpertProfile,
+  FairnessFlag,
   FeeRule,
   FileRecord,
   FileVersion,
+  GitConfig,
+  GitIdentity,
+  GitLink,
   Grant,
+  GraphArtifact,
+  GraphDiff,
+  HealthRule,
+  HealthSnapshot,
   IdempotencyRecord,
   Institute,
   IprDraft,
   IprInventor,
   IprRequest,
   IprReview,
+  IprRoutingRule,
   JobRun,
+  MetadataSchema,
   Milestone,
   NotificationPreference,
   NotificationRecord,
+  Programme,
   Project,
   ProjectMember,
   RoleAssignment,
   RubricConfig,
+  StudentProfile,
   TemplateVersion,
   Theme,
+  UnderstandingRun,
   User,
+  UserProfile,
+  Vertical,
 } from '../types';
 import {
+  ActivityEventRepository,
   AuditEventRepository,
   BaseRepository,
+  CheckInRepository,
   EmailMessage,
   EmailProvider,
   FileVersionRepository,
   GitVisibilityChecker,
+  GraphArtifactRepository,
+  GraphDiffRepository,
+  HealthSnapshotRepository,
   IprDraftRepository,
   IprRequestRepository,
   ProjectRepository,
@@ -45,7 +73,10 @@ import {
   SignedDownloadResult,
   StorageAdapter,
   StorageObject,
+  UnderstandingCacheStore,
+  UnderstandingRunRepository,
   UserRepository,
+  WebhookDeliveryStore,
 } from './interfaces';
 import { formatUtcAsIst } from '../time';
 
@@ -136,6 +167,25 @@ class InMemoryProjectRepository extends InMemoryBaseRepository<Project> implemen
         .join(' ')
         .toLowerCase();
       return haystack.includes(q);
+    });
+  }
+
+  async listByProgrammeAndStatus(
+    instituteId: string,
+    programmeId?: string,
+    status?: Project['status']
+  ): Promise<Project[]> {
+    return (await this.list()).filter((p) => {
+      if (p.instituteId !== instituteId || p.deletedAt) return false;
+      if (
+        programmeId &&
+        p.programmeId !== programmeId &&
+        !(p.coProgrammeIds ?? []).includes(programmeId)
+      ) {
+        return false;
+      }
+      if (status && p.status !== status) return false;
+      return true;
     });
   }
 
@@ -333,17 +383,9 @@ class InMemoryAuditEventRepository implements AuditEventRepository {
     throw new AppError('IMMUTABLE_RECORD', 'audit_events is append-only and cannot be deleted.');
   }
 
-  async anonymiseActorForErasure(userId: string): Promise<number> {
-    let count = 0;
-    for (const row of this.rows) {
-      if (row.actorId === userId && !row.anonymised) {
-        row.actorName = 'Erased User';
-        row.ip = '0.0.0.0';
-        row.anonymised = true;
-        count += 1;
-      }
-    }
-    return count;
+  async anonymiseActorForErasure(_userId: string): Promise<number> {
+    // audit_events is strictly immutable; PII erasure updates mutable user_profiles instead.
+    return 0;
   }
 
   // Test-only helper to verify tamper detection (never exposed via API or service layer).
@@ -389,13 +431,152 @@ class InMemoryIprRequestRepository
   }
 }
 
+class InMemoryActivityEventRepository implements ActivityEventRepository {
+  private rows: ActivityEvent[] = [];
+
+  async getById(id: string): Promise<ActivityEvent | null> {
+    const found = this.rows.find((r) => r.id === id);
+    return found ? clone(found) : null;
+  }
+
+  async list(): Promise<ActivityEvent[]> {
+    return clone(this.rows).sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
+  }
+
+  async listByProject(projectId: string): Promise<ActivityEvent[]> {
+    return clone(this.rows.filter((r) => r.projectId === projectId)).sort((a, b) =>
+      b.occurredAt.localeCompare(a.occurredAt)
+    );
+  }
+
+  async findByExternalEventId(projectId: string, externalEventId: string): Promise<ActivityEvent | null> {
+    const found = this.rows.find((r) => r.projectId === projectId && r.externalEventId === externalEventId);
+    return found ? clone(found) : null;
+  }
+
+  async insert(item: ActivityEvent): Promise<ActivityEvent> {
+    this.rows.push(clone(item));
+    return clone(item);
+  }
+
+  async update(_item: ActivityEvent): Promise<never> {
+    throw new AppError('IMMUTABLE_RECORD', 'ActivityEvent is insert-only and cannot be updated.');
+  }
+
+  async delete(_id: string): Promise<never> {
+    throw new AppError('IMMUTABLE_RECORD', 'ActivityEvent is insert-only and cannot be deleted.');
+  }
+
+  exportRaw(): ActivityEvent[] {
+    return clone(this.rows);
+  }
+
+  importRaw(rows: ActivityEvent[]): void {
+    this.rows = clone(rows ?? []);
+  }
+}
+
+class InMemoryCheckInRepository extends InMemoryBaseRepository<CheckIn> implements CheckInRepository {
+  constructor() {
+    super('CheckIn');
+  }
+
+  async listByProject(projectId: string): Promise<CheckIn[]> {
+    return (await this.list())
+      .filter((c) => c.projectId === projectId)
+      .sort((a, b) => b.dueOn.localeCompare(a.dueOn));
+  }
+
+  async listByMentor(mentorId: string): Promise<CheckIn[]> {
+    return (await this.list())
+      .filter((c) => c.mentorId === mentorId)
+      .sort((a, b) => b.dueOn.localeCompare(a.dueOn));
+  }
+}
+
+class InMemoryHealthSnapshotRepository implements HealthSnapshotRepository {
+  private rows: HealthSnapshot[] = [];
+
+  async getById(id: string): Promise<HealthSnapshot | null> {
+    const found = this.rows.find((r) => r.id === id);
+    return found ? clone(found) : null;
+  }
+
+  async list(): Promise<HealthSnapshot[]> {
+    return clone(this.rows).sort((a, b) => b.computedAt.localeCompare(a.computedAt));
+  }
+
+  async listByProject(projectId: string): Promise<HealthSnapshot[]> {
+    return clone(this.rows.filter((r) => r.projectId === projectId)).sort((a, b) =>
+      b.computedAt.localeCompare(a.computedAt)
+    );
+  }
+
+  async getLatestForProject(projectId: string): Promise<HealthSnapshot | null> {
+    const list = await this.listByProject(projectId);
+    return list[0] ?? null;
+  }
+
+  async insert(item: HealthSnapshot): Promise<HealthSnapshot> {
+    this.rows.push(clone(item));
+    return clone(item);
+  }
+
+  async update(_item: HealthSnapshot): Promise<never> {
+    throw new AppError('IMMUTABLE_RECORD', 'HealthSnapshot is insert-only.');
+  }
+
+  async delete(_id: string): Promise<never> {
+    throw new AppError('IMMUTABLE_RECORD', 'HealthSnapshot is insert-only.');
+  }
+
+  exportRaw(): HealthSnapshot[] {
+    return clone(this.rows);
+  }
+
+  importRaw(rows: HealthSnapshot[]): void {
+    this.rows = clone(rows ?? []);
+  }
+}
+
+class InMemoryUnderstandingRunRepository
+  extends InMemoryBaseRepository<UnderstandingRun>
+  implements UnderstandingRunRepository
+{
+  constructor() {
+    super('UnderstandingRun');
+  }
+
+  private readonly terminalStatuses = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'SKIPPED_CACHED']);
+
+  async update(item: UnderstandingRun): Promise<UnderstandingRun> {
+    const existing = await this.getById(item.id);
+    if (existing && this.terminalStatuses.has(existing.status)) {
+      throw new AppError('IMMUTABLE_RECORD', `UnderstandingRun ${item.id} is terminal (${existing.status}) and immutable.`);
+    }
+    return super.update(item);
+  }
+
+  async listByProject(projectId: string): Promise<UnderstandingRun[]> {
+    return (await this.list())
+      .filter((r) => r.projectId === projectId)
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  }
+}
+
 export function createInMemoryRepositories(): RepositoryBundle & {
   __auditRepo: InMemoryAuditEventRepository;
 } {
   const institutes = new InMemoryBaseRepository<Institute>('Institute');
   const departments = new InMemoryBaseRepository<Department>('Department');
+  const programmes = new InMemoryBaseRepository<Programme>('Programme');
+  const verticals = new InMemoryBaseRepository<Vertical>('Vertical');
+  const metadataSchemas = new InMemoryBaseRepository<MetadataSchema>('MetadataSchema');
   const themes = new InMemoryBaseRepository<Theme>('Theme');
   const users = new InMemoryUserRepository();
+  const userProfiles = new InMemoryBaseRepository<UserProfile>('UserProfile');
+  const studentProfiles = new InMemoryBaseRepository<StudentProfile>('StudentProfile');
+  const expertProfiles = new InMemoryBaseRepository<ExpertProfile>('ExpertProfile');
   const roleAssignments = new InMemoryBaseRepository<RoleAssignment>('RoleAssignment');
   const grants = new InMemoryBaseRepository<Grant>('Grant');
   const projects = new InMemoryProjectRepository();
@@ -405,6 +586,7 @@ export function createInMemoryRepositories(): RepositoryBundle & {
   const files = new InMemoryBaseRepository<FileRecord>('FileRecord');
   const fileVersions = new InMemoryFileVersionRepository();
   const iprRequests = new InMemoryIprRequestRepository();
+  const iprRoutingRules = new InMemoryBaseRepository<IprRoutingRule>('IprRoutingRule');
   const iprInventors = new InMemoryBaseRepository<IprInventor>('IprInventor');
   const iprDrafts = new InMemoryIprDraftRepository();
   const iprReviews = new InMemoryBaseRepository<IprReview>('IprReview');
@@ -422,11 +604,95 @@ export function createInMemoryRepositories(): RepositoryBundle & {
   const exportsRepo = new InMemoryBaseRepository<EvidenceExport>('EvidenceExport');
   let idempotencyMap = new Map<string, IdempotencyRecord>();
 
+  // Repo Monitoring
+  const activityEvents = new InMemoryActivityEventRepository();
+  const gitConfigs = new InMemoryBaseRepository<GitConfig>('GitConfig');
+  const gitLinks = new InMemoryBaseRepository<GitLink>('GitLink');
+  const gitIdentities = new InMemoryBaseRepository<GitIdentity>('GitIdentity');
+  const contributionSummaries = new InMemoryBaseRepository<ContributionSummary>('ContributionSummary');
+  const fairnessFlags = new InMemoryBaseRepository<FairnessFlag>('FairnessFlag');
+  const checkInSchedules = new InMemoryBaseRepository<CheckInSchedule>('CheckInSchedule');
+  const checkIns = new InMemoryCheckInRepository();
+  const checkInAmendments = new InMemoryBaseRepository<CheckInAmendment>('CheckInAmendment');
+  const activityProfiles = new InMemoryBaseRepository<ActivityProfile>('ActivityProfile');
+  const healthRules = new InMemoryBaseRepository<HealthRule>('HealthRule');
+  const healthSnapshots = new InMemoryHealthSnapshotRepository();
+  let webhookMap = new Map<string, string>();
+  const webhookDeliveries: WebhookDeliveryStore = {
+    async has(deliveryId: string) {
+      return webhookMap.has(deliveryId);
+    },
+    async mark(deliveryId: string, receivedAt: string) {
+      webhookMap.set(deliveryId, receivedAt);
+    },
+    async count() {
+      return webhookMap.size;
+    },
+    async purgeOlderThan(cutoffIso: string) {
+      let removed = 0;
+      for (const [k, v] of webhookMap.entries()) {
+        if (v < cutoffIso) {
+          webhookMap.delete(k);
+          removed += 1;
+        }
+      }
+      return removed;
+    },
+  };
+
+  // Project Understanding
+  const understandingPolicies = new InMemoryBaseRepository<AnalysisPolicy>('AnalysisPolicy');
+  const understandingRuns = new InMemoryUnderstandingRunRepository();
+  let artifactsMap = new Map<string, GraphArtifact>();
+  const graphArtifacts: GraphArtifactRepository = {
+    async getByRunId(runId: string) {
+      const hit = artifactsMap.get(runId);
+      return hit ? clone(hit) : null;
+    },
+    async put(artifact: GraphArtifact) {
+      artifactsMap.set(artifact.runId, clone(artifact));
+      return clone(artifact);
+    },
+    async delete(runId: string) {
+      artifactsMap.delete(runId);
+    },
+  };
+  let diffsMap = new Map<string, GraphDiff>();
+  const graphDiffs: GraphDiffRepository = {
+    async getById(id: string) {
+      const hit = diffsMap.get(id);
+      return hit ? clone(hit) : null;
+    },
+    async put(diff: GraphDiff) {
+      diffsMap.set(diff.id, clone(diff));
+      return clone(diff);
+    },
+    async listByProject(projectId: string) {
+      return clone(Array.from(diffsMap.values()).filter((d) => d.projectId === projectId));
+    },
+  };
+  let cacheMap = new Map<string, { runId: string; storedAt: string }>();
+  const understandingCache: UnderstandingCacheStore = {
+    async get(key: string) {
+      const hit = cacheMap.get(key);
+      return hit ? clone(hit) : null;
+    },
+    async set(key: string, runId: string, storedAt: string) {
+      cacheMap.set(key, { runId, storedAt });
+    },
+  };
+
   return {
     institutes,
     departments,
+    programmes,
+    verticals,
+    metadataSchemas,
     themes,
     users,
+    userProfiles,
+    studentProfiles,
+    expertProfiles,
     roleAssignments,
     grants,
     projects,
@@ -436,6 +702,7 @@ export function createInMemoryRepositories(): RepositoryBundle & {
     files,
     fileVersions,
     iprRequests,
+    iprRoutingRules,
     iprInventors,
     iprDrafts,
     iprReviews,
@@ -461,12 +728,36 @@ export function createInMemoryRepositories(): RepositoryBundle & {
         idempotencyMap.set(record.key, clone(record));
       },
     },
+    activityEvents,
+    gitConfigs,
+    gitLinks,
+    gitIdentities,
+    contributionSummaries,
+    fairnessFlags,
+    checkInSchedules,
+    checkIns,
+    checkInAmendments,
+    activityProfiles,
+    healthRules,
+    healthSnapshots,
+    webhookDeliveries,
+    understandingPolicies,
+    understandingRuns,
+    graphArtifacts,
+    graphDiffs,
+    understandingCache,
     snapshot() {
       return {
         institutes: institutes.exportRaw(),
         departments: departments.exportRaw(),
+        programmes: programmes.exportRaw(),
+        verticals: verticals.exportRaw(),
+        metadataSchemas: metadataSchemas.exportRaw(),
         themes: themes.exportRaw(),
         users: users.exportRaw(),
+        userProfiles: userProfiles.exportRaw(),
+        studentProfiles: studentProfiles.exportRaw(),
+        expertProfiles: expertProfiles.exportRaw(),
         roleAssignments: roleAssignments.exportRaw(),
         grants: grants.exportRaw(),
         projects: projects.exportRaw(),
@@ -476,6 +767,7 @@ export function createInMemoryRepositories(): RepositoryBundle & {
         files: files.exportRaw(),
         fileVersions: fileVersions.exportRaw(),
         iprRequests: iprRequests.exportRaw(),
+        iprRoutingRules: iprRoutingRules.exportRaw(),
         iprInventors: iprInventors.exportRaw(),
         iprDrafts: iprDrafts.exportRaw(),
         iprReviews: iprReviews.exportRaw(),
@@ -492,14 +784,38 @@ export function createInMemoryRepositories(): RepositoryBundle & {
         jobs: jobs.exportRaw(),
         exports: exportsRepo.exportRaw(),
         idempotency: Array.from(idempotencyMap.entries()).map(([k, v]) => [k, clone(v)]),
+        activityEvents: activityEvents.exportRaw(),
+        gitConfigs: gitConfigs.exportRaw(),
+        gitLinks: gitLinks.exportRaw(),
+        gitIdentities: gitIdentities.exportRaw(),
+        contributionSummaries: contributionSummaries.exportRaw(),
+        fairnessFlags: fairnessFlags.exportRaw(),
+        checkInSchedules: checkInSchedules.exportRaw(),
+        checkIns: checkIns.exportRaw(),
+        checkInAmendments: checkInAmendments.exportRaw(),
+        activityProfiles: activityProfiles.exportRaw(),
+        healthRules: healthRules.exportRaw(),
+        healthSnapshots: healthSnapshots.exportRaw(),
+        webhookDeliveries: Array.from(webhookMap.entries()),
+        understandingPolicies: understandingPolicies.exportRaw(),
+        understandingRuns: understandingRuns.exportRaw(),
+        graphArtifacts: Array.from(artifactsMap.entries()).map(([k, v]) => [k, clone(v)]),
+        graphDiffs: Array.from(diffsMap.entries()).map(([k, v]) => [k, clone(v)]),
+        understandingCache: Array.from(cacheMap.entries()).map(([k, v]) => [k, clone(v)]),
       };
     },
     restore(raw: unknown) {
       const s = raw as Record<string, unknown>;
       institutes.importRaw(s.institutes as Array<[string, Institute]>);
       departments.importRaw(s.departments as Array<[string, Department]>);
+      programmes.importRaw((s.programmes ?? []) as Array<[string, Programme]>);
+      verticals.importRaw((s.verticals ?? []) as Array<[string, Vertical]>);
+      metadataSchemas.importRaw((s.metadataSchemas ?? []) as Array<[string, MetadataSchema]>);
       themes.importRaw(s.themes as Array<[string, Theme]>);
       users.importRaw(s.users as Array<[string, User]>);
+      userProfiles.importRaw((s.userProfiles ?? []) as Array<[string, UserProfile]>);
+      studentProfiles.importRaw((s.studentProfiles ?? []) as Array<[string, StudentProfile]>);
+      expertProfiles.importRaw((s.expertProfiles ?? []) as Array<[string, ExpertProfile]>);
       roleAssignments.importRaw(s.roleAssignments as Array<[string, RoleAssignment]>);
       grants.importRaw(s.grants as Array<[string, Grant]>);
       projects.importRaw(s.projects as Array<[string, Project]>);
@@ -509,6 +825,7 @@ export function createInMemoryRepositories(): RepositoryBundle & {
       files.importRaw(s.files as Array<[string, FileRecord]>);
       fileVersions.importRaw(s.fileVersions as Array<[string, FileVersion]>);
       iprRequests.importRaw(s.iprRequests as Array<[string, IprRequest]>);
+      iprRoutingRules.importRaw((s.iprRoutingRules ?? []) as Array<[string, IprRoutingRule]>);
       iprInventors.importRaw(s.iprInventors as Array<[string, IprInventor]>);
       iprDrafts.importRaw(s.iprDrafts as Array<[string, IprDraft]>);
       iprReviews.importRaw(s.iprReviews as Array<[string, IprReview]>);
@@ -525,6 +842,24 @@ export function createInMemoryRepositories(): RepositoryBundle & {
       jobs.importRaw(s.jobs as Array<[string, JobRun]>);
       exportsRepo.importRaw(s.exports as Array<[string, EvidenceExport]>);
       idempotencyMap = new Map(s.idempotency as Array<[string, IdempotencyRecord]>);
+      activityEvents.importRaw((s.activityEvents ?? []) as ActivityEvent[]);
+      gitConfigs.importRaw((s.gitConfigs ?? []) as Array<[string, GitConfig]>);
+      gitLinks.importRaw((s.gitLinks ?? []) as Array<[string, GitLink]>);
+      gitIdentities.importRaw((s.gitIdentities ?? []) as Array<[string, GitIdentity]>);
+      contributionSummaries.importRaw((s.contributionSummaries ?? []) as Array<[string, ContributionSummary]>);
+      fairnessFlags.importRaw((s.fairnessFlags ?? []) as Array<[string, FairnessFlag]>);
+      checkInSchedules.importRaw((s.checkInSchedules ?? []) as Array<[string, CheckInSchedule]>);
+      checkIns.importRaw((s.checkIns ?? []) as Array<[string, CheckIn]>);
+      checkInAmendments.importRaw((s.checkInAmendments ?? []) as Array<[string, CheckInAmendment]>);
+      activityProfiles.importRaw((s.activityProfiles ?? []) as Array<[string, ActivityProfile]>);
+      healthRules.importRaw((s.healthRules ?? []) as Array<[string, HealthRule]>);
+      healthSnapshots.importRaw((s.healthSnapshots ?? []) as HealthSnapshot[]);
+      webhookMap = new Map((s.webhookDeliveries ?? []) as Array<[string, string]>);
+      understandingPolicies.importRaw((s.understandingPolicies ?? []) as Array<[string, AnalysisPolicy]>);
+      understandingRuns.importRaw((s.understandingRuns ?? []) as Array<[string, UnderstandingRun]>);
+      artifactsMap = new Map((s.graphArtifacts ?? []) as Array<[string, GraphArtifact]>);
+      diffsMap = new Map((s.graphDiffs ?? []) as Array<[string, GraphDiff]>);
+      cacheMap = new Map((s.understandingCache ?? []) as Array<[string, { runId: string; storedAt: string }]>);
     },
   };
 }

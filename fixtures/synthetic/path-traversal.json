@@ -1,0 +1,7 @@
+{
+  "synthetic": true,
+  "nodes": [
+    { "id": "bad_1", "kind": "FILE", "path": "../../etc/passwd", "name": "TraversalNode", "summary": "Should be rejected by path traversal check." }
+  ],
+  "edges": []
+}

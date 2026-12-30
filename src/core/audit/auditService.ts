@@ -1,8 +1,8 @@
 import { canonicalJson, generateUuid, sha256String } from '../crypto';
 import { AppError } from '../errors';
-import { AuditEventRepository } from '../repositories/interfaces';
+import { AuditEventRepository, BaseRepository } from '../repositories/interfaces';
 import { allow } from '../policy/policy';
-import { AuditEvent, Role, SessionActor } from '../types';
+import { AuditEvent, Role, SessionActor, UserProfile } from '../types';
 import { nowUtcIso } from '../time';
 
 export const AUDIT_MAX_EXPORT_ROWS = 50_000;
@@ -25,6 +25,8 @@ export interface AuditSearchFilter {
   toIso?: string;
 }
 
+// Hash strictly covers non-PII immutable audit facts. Mutable PII (name, email, initials)
+// lives in the separate `user_profiles` collection so DPDP erasure never mutates hash-chained rows.
 export async function computeAuditEventHash(
   row: Omit<AuditEvent, 'hash'>
 ): Promise<string> {
@@ -32,13 +34,11 @@ export async function computeAuditEventHash(
     id: row.id,
     instituteId: row.instituteId,
     actorId: row.actorId,
-    actorName: row.actorName,
     actorRole: row.actorRole,
     action: row.action,
     recordType: row.recordType,
     recordId: row.recordId,
     at: row.at,
-    ip: row.ip,
     before: row.before,
     after: row.after,
     prevHash: row.prevHash,
@@ -49,8 +49,56 @@ export async function computeAuditEventHash(
 export class AuditService {
   constructor(
     private readonly repo: AuditEventRepository,
-    private readonly clock: () => Date = () => new Date()
+    private readonly clock: () => Date = () => new Date(),
+    private readonly userProfiles?: BaseRepository<UserProfile>
   ) {}
+
+  private async upsertActorProfile(params: {
+    instituteId: string;
+    actorId: string;
+    actorName: string;
+    at: string;
+  }): Promise<void> {
+    if (!this.userProfiles || !params.actorId || params.actorId === 'SYSTEM') return;
+    const existing = await this.userProfiles.getById(params.actorId);
+    if (existing?.erased) return;
+    if (!existing) {
+      const initials = (params.actorName || params.actorId)
+        .trim()
+        .split(/\s+/)
+        .slice(0, 2)
+        .map((p) => p[0]?.toUpperCase() ?? '')
+        .join('') || 'U';
+      await this.userProfiles.insert({
+        id: params.actorId,
+        userId: params.actorId,
+        instituteId: params.instituteId,
+        createdAt: params.at,
+        updatedAt: params.at,
+        createdBy: params.actorId,
+        email: '',
+        name: params.actorName || params.actorId,
+        initials,
+        erased: false,
+        erasedAt: null,
+      });
+    }
+  }
+
+  private async attachDisplayNames(rows: AuditEvent[]): Promise<AuditEvent[]> {
+    if (!this.userProfiles) return rows;
+    const profiles = await this.userProfiles.list();
+    const profileMap = new Map(profiles.map((p) => [p.id, p]));
+    return rows.map((row) => {
+      const prof = profileMap.get(row.actorId);
+      if (!prof) return row;
+      return {
+        ...row,
+        actorName: prof.erased ? 'Erased User' : prof.name || row.actorName,
+        anonymised: prof.erased || row.anonymised,
+      };
+    });
+  }
 
   async record(params: {
     instituteId: string;
@@ -67,6 +115,12 @@ export class AuditService {
     const latest = await this.repo.getLatest(params.instituteId);
     const prevHash = latest?.hash ?? GENESIS_HASH;
     const at = nowUtcIso(this.clock);
+    await this.upsertActorProfile({
+      instituteId: params.instituteId,
+      actorId: params.actorId,
+      actorName: params.actorName,
+      at,
+    });
     const draft: Omit<AuditEvent, 'hash'> = {
       id: generateUuid(),
       instituteId: params.instituteId,
@@ -74,19 +128,24 @@ export class AuditService {
       updatedAt: at,
       createdBy: params.actorId,
       actorId: params.actorId,
-      actorName: params.actorName,
+      // Persisted audit rows store zero inline PII; names are joined from user_profiles on read.
+      actorName: params.actorId === 'SYSTEM' ? 'System' : '',
       actorRole: params.actorRole,
       action: params.action,
       recordType: params.recordType,
       recordId: params.recordId,
       at,
-      ip: params.ip || '0.0.0.0',
+      ip: '0.0.0.0',
       before: params.before ?? null,
       after: params.after ?? null,
       prevHash,
     };
     const hash = await computeAuditEventHash(draft);
-    return this.repo.insert({ ...draft, hash });
+    const inserted = await this.repo.insert({ ...draft, hash });
+    return {
+      ...inserted,
+      actorName: params.actorName || inserted.actorName,
+    };
   }
 
   async verifyChain(instituteId: string): Promise<AuditChainVerification> {
@@ -104,19 +163,16 @@ export class AuditService {
           reason: `prevHash mismatch at row ${i} (${row.action}). Expected ${expectedPrev.slice(0, 12)}..., found ${row.prevHash.slice(0, 12)}...`,
         };
       }
-      // Anonymised rows resulting from DPDP erasure keep a marker; non-anonymised rows must match exact hash.
-      if (!row.anonymised) {
-        const { hash, ...rest } = row;
-        const recomputed = await computeAuditEventHash(rest);
-        if (recomputed !== hash) {
-          return {
-            valid: false,
-            checkedCount: i + 1,
-            brokenAtIndex: i,
-            brokenEventId: row.id,
-            reason: `SHA-256 content digest mismatch at row ${i} (${row.action}).`,
-          };
-        }
+      const { hash, ...rest } = row;
+      const recomputed = await computeAuditEventHash(rest);
+      if (recomputed !== hash) {
+        return {
+          valid: false,
+          checkedCount: i + 1,
+          brokenAtIndex: i,
+          brokenEventId: row.id,
+          reason: `SHA-256 content digest mismatch at row ${i} (${row.action}).`,
+        };
       }
       expectedPrev = row.hash;
     }
@@ -179,8 +235,10 @@ export class AuditService {
     const newestFirst = [...filtered].reverse();
     const limit = Math.min(options?.limit ?? 100, AUDIT_MAX_EXPORT_ROWS);
     const offset = Math.max(0, options?.offset ?? 0);
+    const sliced = newestFirst.slice(offset, offset + limit);
+    const hydrated = await this.attachDisplayNames(sliced);
     return {
-      items: newestFirst.slice(offset, offset + limit),
+      items: hydrated,
       total: newestFirst.length,
       truncated: newestFirst.length > limit,
     };
@@ -188,7 +246,7 @@ export class AuditService {
 
   async exportCsv(actor: SessionActor, filter: AuditSearchFilter = {}): Promise<{ csv: string; rowCount: number }> {
     const result = await this.search(actor, filter, { limit: AUDIT_MAX_EXPORT_ROWS, offset: 0 });
-    const header = 'id,at,actorId,actorName,actorRole,action,recordType,recordId,ip,prevHash,hash';
+    const header = 'id,at,actorId,actorName,actorRole,action,recordType,recordId,prevHash,hash';
     const lines = result.items.map((e) =>
       [
         e.id,
@@ -199,7 +257,6 @@ export class AuditService {
         JSON.stringify(e.action),
         e.recordType,
         e.recordId,
-        e.ip,
         e.prevHash,
         e.hash,
       ].join(',')

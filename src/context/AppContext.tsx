@@ -20,6 +20,36 @@ import {
   USERS,
 } from '../data/seed';
 import { computeEventHash, formatIstTimestamp, sha256Hex } from '../utils/crypto';
+import { apiClient, setApiSessionToken } from '../services/apiClient';
+
+export interface ApiActorSummary {
+  user: {
+    id: string;
+    name: string;
+    email: string;
+    initials: string;
+    programmeId?: string;
+    departmentId?: string;
+    instituteId: string;
+  };
+  roleAssignments: Array<{ role: string; scopeType?: string; scopeId?: string }>;
+}
+
+export interface ApiProjectSummary {
+  id: string;
+  code: string;
+  title: string;
+  abstract?: string;
+  domain?: string;
+  category: string;
+  programmeId?: string;
+  departmentId?: string;
+  primaryVertical?: string;
+  status?: string;
+  ipHold?: boolean;
+  mentorUserId?: string;
+  updatedAt?: string;
+}
 
 const STORAGE_KEY = 'iic_launchpad_state_v1';
 
@@ -87,6 +117,14 @@ interface AppContextValue {
   restoreAuditChain: () => Promise<void>;
   resetDemoData: () => Promise<void>;
   lastSavedAt: number;
+  // Live /api/v1 session (Bearer token held strictly in JS memory)
+  apiReady: boolean;
+  apiActor: ApiActorSummary | null;
+  apiProjects: ApiProjectSummary[];
+  apiError: string | null;
+  refreshApiSession: (email?: string) => Promise<boolean>;
+  syncApiProjects: () => Promise<ApiProjectSummary[]>;
+  signInWithEmail: (email: string) => Promise<boolean>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -108,6 +146,8 @@ function parseHashRoute(): RouteId {
     'governance',
     'design-system',
     'settings',
+    'monitoring',
+    'understanding',
   ];
   if (valid.includes(raw as RouteId)) return raw as RouteId;
   return 'home';
@@ -127,6 +167,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [hydrated, setHydrated] = useState(false);
   const [lastSavedAt, setLastSavedAt] = useState<number>(Date.now());
+  const [apiReady, setApiReady] = useState(false);
+  const [apiActor, setApiActor] = useState<ApiActorSummary | null>(null);
+  const [apiProjects, setApiProjects] = useState<ApiProjectSummary[]>([]);
+  const [apiError, setApiError] = useState<string | null>(null);
 
   const pushToast = useCallback(
     (title: string, description?: string, variant: ToastMessage['variant'] = 'info') => {
@@ -235,7 +279,73 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setDarkMode((prev) => !prev);
   }, []);
 
-  const currentUser = USERS[currentUserId] || USERS.aarav;
+  const currentUser: UserProfile = useMemo(() => {
+    if (apiActor?.user) {
+      const roles = (apiActor.roleAssignments ?? []).map((r) => r.role);
+      const mappedRole: Role = roles.some((r) =>
+        ['SUPER_ADMIN', 'CONVENER', 'IPR_COORDINATOR', 'PRINCIPAL_VIEWER'].includes(r)
+      )
+        ? 'convener'
+        : roles.some((r) => ['FACULTY_MENTOR', 'IP_EXPERT'].includes(r))
+          ? 'mentor'
+          : 'student';
+      return {
+        id: apiActor.user.id,
+        name: apiActor.user.name,
+        initials: apiActor.user.initials || 'SA',
+        role: mappedRole,
+        roleLabel: roles[0] ?? 'Authorized User',
+        department: apiActor.user.departmentId ?? 'IIC',
+        email: apiActor.user.email,
+        ringClass: 'ring-electric-violet',
+        avatarBgClass: 'bg-ink',
+        avatarTextClass: 'text-lime',
+      };
+    }
+    return USERS[currentUserId] || USERS.siddharth;
+  }, [apiActor, currentUserId]);
+
+  const syncApiProjects = useCallback(async (): Promise<ApiProjectSummary[]> => {
+    try {
+      const res = await apiClient.listProjects<{ items: ApiProjectSummary[] }>({ limit: 100 });
+      const list = Array.isArray(res?.items) ? res.items : [];
+      setApiProjects(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const refreshApiSession = useCallback(
+    async (_emailOverride?: string): Promise<boolean> => {
+      try {
+        const res = await apiClient.getMe<{
+          actor: ApiActorSummary;
+          notifications?: unknown[];
+        }>();
+        if (!res?.actor) {
+          setApiReady(false);
+          return false;
+        }
+        setApiActor(res.actor);
+        setApiReady(true);
+        setApiError(null);
+        await syncApiProjects();
+        return true;
+      } catch (err) {
+        setApiReady(false);
+        setApiActor(null);
+        setApiError(err instanceof Error ? err.message : 'Sign in with Google to access live data.');
+        return false;
+      }
+    },
+    [syncApiProjects]
+  );
+
+  useEffect(() => {
+    if (!hydrated) return;
+    void refreshApiSession();
+  }, [hydrated, refreshApiSession]);
 
   const appendAuditEvent = useCallback(
     async (projectCode: string, action: string, details: string, actorOverride?: UserProfile) => {
@@ -294,12 +404,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     (userId: string) => {
       const user = USERS[userId] || USERS.aarav;
       setCurrentUserId(user.id);
+      void refreshApiSession(user.email);
       pushToast(`Signed in as ${user.name}`, user.roleLabel, 'success');
       if (user.role === 'convener') navigate('reports');
       else if (user.role === 'mentor') navigate('review');
       else navigate('home');
     },
-    [navigate, pushToast]
+    [navigate, pushToast, refreshApiSession]
+  );
+
+  const signInWithEmail = useCallback(
+    async (email: string): Promise<boolean> => {
+      const ok = await refreshApiSession(email);
+      if (ok) {
+        const matched = Object.values(USERS).find((u) => u.email.toLowerCase() === email.trim().toLowerCase());
+        if (matched) setCurrentUserId(matched.id);
+      }
+      return ok;
+    },
+    [refreshApiSession]
   );
 
   const activeProject = useMemo(
@@ -421,11 +544,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       setProjects((prev) => [newProject, ...prev]);
       setActiveProjectId(newProject.id);
+      if (apiReady) {
+        try {
+          await apiClient.createProject({
+            title: newProject.title,
+            abstract: newProject.summary,
+            domain: newProject.department,
+            category: newProject.track === 'Copyright Track' ? 'SOFTWARE' : 'HARDWARE',
+            primaryVertical: 'INNOVATION',
+          });
+          void syncApiProjects();
+        } catch {
+          // keep local vault intact if backend validation differs
+        }
+      }
       await appendAuditEvent(code, 'Created IP Hold Vault', `Initialized private repository for "${newProject.title}".`);
       pushToast('Project vault created', `${code} locked in IP Hold`, 'success');
       return newProject;
     },
-    [appendAuditEvent, currentUser, projects.length, pushToast]
+    [apiReady, appendAuditEvent, currentUser, projects.length, pushToast, syncApiProjects]
   );
 
   const uploadRevision = useCallback(
@@ -923,6 +1060,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     restoreAuditChain,
     resetDemoData,
     lastSavedAt,
+    apiReady,
+    apiActor,
+    apiProjects,
+    apiError,
+    refreshApiSession,
+    syncApiProjects,
+    signInWithEmail,
   };
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
