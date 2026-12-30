@@ -86,7 +86,7 @@ function getIdempotencyKey(req: Request): string | undefined {
   return raw && raw.trim().length > 0 ? raw.trim().slice(0, 128) : undefined;
 }
 
-async function createApp(): Promise<{ app: express.Express; core: CoreContainer }> {
+export async function createApp(): Promise<{ app: express.Express; core: CoreContainer }> {
   const core = createCoreContainer({
     adapterMode: ADAPTER_MODE,
     firebase:
@@ -1109,40 +1109,45 @@ async function createApp(): Promise<{ app: express.Express; core: CoreContainer 
   });
 
   // Frontend mounting (Vite middleware in dev, dist/ static in prod)
-  if (!IS_PROD) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: false,
-        ws: false,
-      },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      const indexFile = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
-        res.status(404).send('Build output missing. Run npm run build first.');
-      }
-    });
+  // Skipped on Vercel where dist/ is served directly by the CDN.
+  if (!process.env.VERCEL) {
+    if (!IS_PROD) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          ws: false,
+        },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        const indexFile = path.join(distDir, 'index.html');
+        if (fs.existsSync(indexFile)) {
+          res.sendFile(indexFile);
+        } else {
+          res.status(404).send('Build output missing. Run npm run build first.');
+        }
+      });
+    }
   }
 
   return { app, core };
 }
 
-createApp()
-  .then(({ app }) => {
-    app.listen(PORT, '0.0.0.0', () => {
-      logger.info('server_started', { port: PORT, adapterMode: ADAPTER_MODE, prod: IS_PROD });
+if (!process.env.VERCEL) {
+  createApp()
+    .then(({ app }) => {
+      app.listen(PORT, '0.0.0.0', () => {
+        logger.info('server_started', { port: PORT, adapterMode: ADAPTER_MODE, prod: IS_PROD });
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start server:', err);
+      process.exit(1);
     });
-  })
-  .catch((err) => {
-    console.error('Failed to start server:', err);
-    process.exit(1);
-  });
+}
