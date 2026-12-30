@@ -9,23 +9,37 @@ import { RepositoryBundle } from '../../repositories/interfaces';
 import { UnitOfWork } from '../../tx/unitOfWork';
 import { addCalendarOffset, nowUtcIso, toIstCalendarDate } from '../../time';
 import {
+  ActivityProfile,
   Approval,
+  CheckInSchedule,
   ConsentPurpose,
   ConsentRecord,
   DataPrincipalRequest,
   ErasureRequestType,
   EvidenceExport,
+  ExpertProfile,
+  GitConfig,
   Grant,
+  HealthRule,
   IicCategory,
+  IprRoutingRule,
   IprStage,
+  MetadataSchema,
+  Programme,
+  ProjectCategory,
   Role,
   RoleAssignment,
   RubricConfig,
   ScopeType,
   SessionActor,
-  User,
+  Vertical,
 } from '../../types';
-import { ProjectService } from '../moduleA/projectService';
+import { CheckInService } from '../../checkins/checkInService';
+import { ContributionService } from '../../contributions/contributionService';
+import { GitMonitoringService } from '../../git/gitMonitoringService';
+import { HealthService } from '../../health/healthService';
+import { UnderstandingService } from '../../understanding/understandingService';
+import { ProjectService, projectToPolicyResource } from '../moduleA/projectService';
 import { IprService } from '../moduleB/iprService';
 
 interface CachedDashboard {
@@ -33,18 +47,39 @@ interface CachedDashboard {
   data: ScopedDashboardData;
 }
 
+export interface MatrixCell {
+  programmeId: string;
+  programmeCode: string;
+  category: ProjectCategory;
+  vertical: string;
+  count: number;
+}
+
 export interface ScopedDashboardData {
   scopeKey: string;
   cachedAt: string;
   visibleProjectsCount: number;
   hiddenProjectsTotalOnly: number;
-  byDepartment: Record<string, number>;
+  byProgramme: Record<string, number>;
+  byCategory: Record<string, number>;
+  byVertical: Record<string, number>;
+  byDepartment: Record<string, number>; // Legacy optional grouping summary
   byTheme: Record<string, number>;
   byStatus: Record<string, number>;
   byAcademicYear: Record<string, number>;
+  matrix: MatrixCell[]; // programme x category x vertical slice
+  venturesByStageAndProgramme: Array<{ programmeId: string; stage: string; count: number }>;
   newPerMonth: Record<string, number>;
   mentorLoad: Array<{ mentorId: string; mentorName: string; projectCount: number }>;
-  stalledProjects: Array<{ id: string; code: string; title: string; departmentId: string; lastActivityAt: string }>;
+  stalledProjects: Array<{
+    id: string;
+    code: string;
+    title: string;
+    programmeId: string;
+    category: ProjectCategory;
+    primaryVertical: string;
+    lastActivityAt: string;
+  }>;
   iprPipelineByStage: Record<string, number>;
   iprTotalInScope: number;
   iprHiddenTotalOnly: number;
@@ -54,15 +89,27 @@ export interface CsvImportPreviewRow {
   rowNo: number;
   email: string;
   name: string;
-  departmentCode: string;
+  programmeCode: string;
+  batchYear?: number;
+  currentTerm?: number;
+  enrolmentNo?: string;
   dobBand: 'UNDER_18' | '18_PLUS';
   valid: boolean;
   error?: string;
 }
 
+export interface MonitoringAdminServices {
+  health?: HealthService;
+  checkIns?: CheckInService;
+  gitMonitoring?: GitMonitoringService;
+  contributions?: ContributionService;
+  understanding?: UnderstandingService;
+}
+
 export class AdminService {
   private readonly dashboardCache = new Map<string, CachedDashboard>();
   private readonly CACHE_TTL_MS = 60_000; // 60 seconds per scope set, never shared across scopes.
+  private monitoring: MonitoringAdminServices = {};
 
   constructor(
     private readonly repos: RepositoryBundle,
@@ -72,6 +119,10 @@ export class AdminService {
     private readonly uow: UnitOfWork,
     private readonly clock: () => Date = () => new Date()
   ) {}
+
+  setMonitoringServices(services: MonitoringAdminServices): void {
+    this.monitoring = services;
+  }
 
   invalidateDashboardCache(): void {
     this.dashboardCache.clear();
@@ -93,35 +144,71 @@ export class AdminService {
     const allProjects = (await this.repos.projects.list()).filter(
       (p) => p.instituteId === actor.user.instituteId && !p.deletedAt
     );
-    const visibleProjects = filterByScope(actor, 'project.dashboard.view', allProjects, (p) => ({
-      instituteId: p.instituteId,
-      departmentId: p.departmentId,
-      themeId: p.themeId,
-      projectId: p.id,
-      resourceType: 'PROJECT',
-      resourceId: p.id,
-    }));
+    const visibleProjects = filterByScope(
+      actor,
+      'project.dashboard.view',
+      allProjects,
+      projectToPolicyResource
+    );
 
+    const programmes = await this.repos.programmes.list();
+    const progCodeMap = new Map(programmes.map((pr) => [pr.id, pr.code]));
+
+    const byProgramme: Record<string, number> = {};
+    const byCategory: Record<string, number> = {};
+    const byVertical: Record<string, number> = {};
     const byDepartment: Record<string, number> = {};
     const byTheme: Record<string, number> = {};
     const byStatus: Record<string, number> = {};
     const byAcademicYear: Record<string, number> = {};
     const newPerMonth: Record<string, number> = {};
+    const matrixMap = new Map<string, MatrixCell>();
+    const ventureMap = new Map<string, { programmeId: string; stage: string; count: number }>();
     const stalledProjects: ScopedDashboardData['stalledProjects'] = [];
 
     for (const p of visibleProjects) {
-      byDepartment[p.departmentId] = (byDepartment[p.departmentId] ?? 0) + 1;
+      byProgramme[p.programmeId] = (byProgramme[p.programmeId] ?? 0) + 1;
+      byCategory[p.category] = (byCategory[p.category] ?? 0) + 1;
+      byVertical[p.primaryVertical] = (byVertical[p.primaryVertical] ?? 0) + 1;
+      if (p.departmentId) {
+        byDepartment[p.departmentId] = (byDepartment[p.departmentId] ?? 0) + 1;
+      }
       byTheme[p.themeId] = (byTheme[p.themeId] ?? 0) + 1;
       byStatus[p.status] = (byStatus[p.status] ?? 0) + 1;
       byAcademicYear[p.academicYear] = (byAcademicYear[p.academicYear] ?? 0) + 1;
       const month = p.createdAt.slice(0, 7);
       newPerMonth[month] = (newPerMonth[month] ?? 0) + 1;
+
+      const mKey = `${p.programmeId}|${p.category}|${p.primaryVertical}`;
+      const existingCell = matrixMap.get(mKey);
+      if (existingCell) {
+        existingCell.count += 1;
+      } else {
+        matrixMap.set(mKey, {
+          programmeId: p.programmeId,
+          programmeCode: progCodeMap.get(p.programmeId) ?? p.programmeId,
+          category: p.category,
+          vertical: p.primaryVertical,
+          count: 1,
+        });
+      }
+
+      if (p.primaryVertical === 'STARTUP' || (p.secondaryVerticals ?? []).includes('STARTUP')) {
+        const stage = String(p.verticalMetadata?.stage ?? 'idea');
+        const vKey = `${p.programmeId}|${stage}`;
+        const existingVenture = ventureMap.get(vKey);
+        if (existingVenture) existingVenture.count += 1;
+        else ventureMap.set(vKey, { programmeId: p.programmeId, stage, count: 1 });
+      }
+
       if (p.stalled) {
         stalledProjects.push({
           id: p.id,
           code: p.code,
           title: p.title,
-          departmentId: p.departmentId,
+          programmeId: p.programmeId,
+          category: p.category,
+          primaryVertical: p.primaryVertical,
           lastActivityAt: p.lastActivityAt,
         });
       }
@@ -158,10 +245,20 @@ export class AdminService {
       cachedAt: nowUtcIso(this.clock),
       visibleProjectsCount: visibleProjects.length,
       hiddenProjectsTotalOnly: Math.max(0, allProjects.length - visibleProjects.length),
+      byProgramme,
+      byCategory,
+      byVertical,
       byDepartment,
       byTheme,
       byStatus,
       byAcademicYear,
+      matrix: Array.from(matrixMap.values()).sort(
+        (a, b) =>
+          a.programmeCode.localeCompare(b.programmeCode) ||
+          a.category.localeCompare(b.category) ||
+          a.vertical.localeCompare(b.vertical)
+      ),
+      venturesByStageAndProgramme: Array.from(ventureMap.values()),
       newPerMonth,
       mentorLoad,
       stalledProjects,
@@ -195,9 +292,12 @@ export class AdminService {
         ) {
           return true;
         }
-        if (roles.has('INNOVATION_HEAD')) {
+        if (roles.has('INNOVATION_HEAD') || roles.has('VERTICAL_LEAD')) {
           return allow(actor, 'project.visibility.change', {
             instituteId: a.instituteId,
+            programmeId: a.programmeId ?? undefined,
+            verticals: a.verticalId ? [a.verticalId] : undefined,
+            category: a.category ?? undefined,
             departmentId: a.departmentId ?? undefined,
             themeId: a.themeId ?? undefined,
             projectId: a.projectId ?? undefined,
@@ -256,6 +356,8 @@ export class AdminService {
           role: approval.payload.role as Role,
           scopeType: approval.payload.scopeType as ScopeType,
           scopeId: String(approval.payload.scopeId),
+          programmeId: approval.payload.programmeId ? String(approval.payload.programmeId) : null,
+          verticalId: approval.payload.verticalId ? String(approval.payload.verticalId) : null,
           startsOn: String(approval.payload.startsOn),
           endsOn: approval.payload.endsOn ? String(approval.payload.endsOn) : null,
           reason: params.comment ?? approval.description,
@@ -300,13 +402,16 @@ export class AdminService {
     return result;
   }
 
-  // C4: User & Scope administration
+  // C4: User & Scope administration (supports combining at most ONE programmeId + ONE verticalId)
   async assignRoleScope(params: {
     actor: SessionActor;
     userId: string;
     role: Role;
     scopeType: ScopeType;
     scopeId: string;
+    programmeId?: string | null;
+    verticalId?: string | null;
+    category?: ProjectCategory | null;
     startsOn: string;
     endsOn: string | null;
     reason?: string;
@@ -333,6 +438,9 @@ export class AdminService {
           role: params.role,
           scopeType: params.scopeType,
           scopeId: params.scopeId,
+          programmeId: params.programmeId ?? null,
+          verticalId: params.verticalId ?? null,
+          category: params.category ?? null,
           startsOn: params.startsOn,
           endsOn: params.endsOn,
           grantedBy: params.actor.user.id,
@@ -349,6 +457,8 @@ export class AdminService {
               role: assignment.role,
               scopeType: assignment.scopeType,
               scopeId: assignment.scopeId,
+              programmeId: assignment.programmeId,
+              verticalId: assignment.verticalId,
               endsOn: assignment.endsOn,
             },
           },
@@ -365,6 +475,8 @@ export class AdminService {
     role: Role;
     scopeType: ScopeType;
     scopeId: string;
+    programmeId?: string | null;
+    verticalId?: string | null;
     startsOn: string;
     endsOn: string;
     reason: string;
@@ -384,8 +496,10 @@ export class AdminService {
       type: 'SCOPE_REQUEST',
       subjectId: params.userId,
       projectId: params.scopeType === 'PROJECT' ? params.scopeId : null,
-      departmentId: params.scopeType === 'DEPARTMENT' ? params.scopeId : null,
-      themeId: params.scopeType === 'THEME' ? params.scopeId : null,
+      programmeId: params.scopeType === 'PROGRAMME' ? params.scopeId : params.programmeId ?? null,
+      verticalId: params.scopeType === 'VERTICAL' ? params.scopeId : params.verticalId ?? null,
+      category: params.scopeType === 'CATEGORY' ? (params.scopeId as ProjectCategory) : null,
+      themeId: null,
       title: `Scope request: ${params.role} (${params.scopeType})`,
       description: params.reason,
       requestedBy: params.actor.user.id,
@@ -399,6 +513,8 @@ export class AdminService {
         role: params.role,
         scopeType: params.scopeType,
         scopeId: params.scopeId,
+        programmeId: params.programmeId ?? null,
+        verticalId: params.verticalId ?? null,
         startsOn: params.startsOn,
         endsOn: params.endsOn,
       },
@@ -507,10 +623,10 @@ export class AdminService {
     return result;
   }
 
-  // C4: CSV user import (preview then apply)
+  // C4: CSV user import (preview then apply) — uses programmeCode (BBA, BCA, BAECO, MCA, PGDM)
   async previewCsvUserImport(csvText: string): Promise<CsvImportPreviewRow[]> {
-    const depts = await this.repos.departments.list();
-    const deptCodes = new Set(depts.map((d) => d.code.toUpperCase()));
+    const programmes = await this.repos.programmes.list();
+    const progCodes = new Set(programmes.map((p) => p.code.toUpperCase()));
     const lines = csvText
       .split(/\r?\n/)
       .map((l) => l.trim())
@@ -518,21 +634,30 @@ export class AdminService {
     const dataLines = lines[0]?.toLowerCase().startsWith('email,') ? lines.slice(1) : lines;
 
     return dataLines.map((line, idx) => {
-      const [rawEmail = '', rawName = '', rawDept = '', rawBand = '18_PLUS'] = line
-        .split(',')
-        .map((s) => s.trim());
+      const [
+        rawEmail = '',
+        rawName = '',
+        rawProg = '',
+        rawBand = '18_PLUS',
+        rawBatch = '',
+        rawTerm = '',
+        rawEnrol = '',
+      ] = line.split(',').map((s) => s.trim());
       const email = rawEmail.toLowerCase();
-      const deptCode = rawDept.toUpperCase();
+      const programmeCode = rawProg.toUpperCase();
       const dobBand = rawBand === 'UNDER_18' ? 'UNDER_18' : '18_PLUS';
       let error: string | undefined;
       if (!email.includes('@')) error = 'Invalid email address.';
       else if (!rawName) error = 'Name is required.';
-      else if (!deptCodes.has(deptCode)) error = `Unknown department code: ${deptCode}`;
+      else if (!progCodes.has(programmeCode)) error = `Unknown programme code: ${programmeCode}`;
       return {
         rowNo: idx + 1,
         email,
         name: rawName,
-        departmentCode: deptCode,
+        programmeCode,
+        batchYear: rawBatch ? Number(rawBatch) : undefined,
+        currentTerm: rawTerm ? Number(rawTerm) : undefined,
+        enrolmentNo: rawEnrol || undefined,
         dobBand,
         valid: !error,
         error,
@@ -544,8 +669,8 @@ export class AdminService {
     const isSuper = actor.roleAssignments.some((a) => a.role === 'SUPER_ADMIN');
     if (!isSuper) throw new AppError('FORBIDDEN', 'Only Super Admin can import users.');
     const preview = await this.previewCsvUserImport(csvText);
-    const depts = await this.repos.departments.list();
-    const deptMap = new Map(depts.map((d) => [d.code.toUpperCase(), d.id]));
+    const programmes = await this.repos.programmes.list();
+    const progMap = new Map(programmes.map((p) => [p.code.toUpperCase(), p]));
     let imported = 0;
     let skipped = 0;
 
@@ -559,9 +684,11 @@ export class AdminService {
         skipped += 1;
         continue;
       }
+      const prog = progMap.get(row.programmeCode);
       const at = nowUtcIso(this.clock);
+      const userId = generateUuid();
       await this.repos.users.insert({
-        id: generateUuid(),
+        id: userId,
         instituteId: actor.user.instituteId,
         createdAt: at,
         updatedAt: at,
@@ -569,7 +696,18 @@ export class AdminService {
         email: row.email,
         name: row.name,
         initials: row.name.split(/\s+/).slice(0, 2).map((s) => s[0]?.toUpperCase() ?? '').join(''),
-        departmentId: deptMap.get(row.departmentCode) ?? 'dept-cse',
+        programmeId: prog?.id ?? programmes[0]?.id ?? 'prog-bba',
+        departmentId: prog?.schoolOrDepartmentId ?? undefined,
+        studentProfile: prog
+          ? {
+              programmeId: prog.id,
+              batchYear: row.batchYear ?? 2026,
+              currentYear: 1,
+              currentTerm: row.currentTerm ?? 1,
+              termType: prog.termType,
+              enrolmentNo: row.enrolmentNo ?? `${prog.code}-${Date.now().toString().slice(-4)}`,
+            }
+          : undefined,
         status: 'ACTIVE',
         dobBand: row.dobBand,
         isExternal: false,
@@ -597,10 +735,14 @@ export class AdminService {
   }
 
   // C5: Evidence pack generator (matching PDF HTML + CSV from ONE dataset, 30-day expiry)
+  // Filters by programmeId, verticalId, projectCategory, quarter, and IIC rubric category.
   async generateEvidencePack(params: {
     actor: SessionActor;
     quarter: 'Q1' | 'Q2' | 'Q3' | 'Q4' | 'ALL';
     category: IicCategory | 'ALL';
+    programmeId?: string | 'ALL';
+    verticalId?: string | 'ALL';
+    projectCategory?: ProjectCategory | 'ALL';
   }): Promise<EvidenceExport> {
     const canExport = allow(params.actor, 'report.export', {
       instituteId: params.actor.user.instituteId,
@@ -611,32 +753,58 @@ export class AdminService {
     const rubrics = await this.repos.rubricConfigs.list();
     const activeRubric = rubrics.find((r) => r.active) ?? rubrics[0];
     const dashboard = await this.getScopedDashboard(params.actor);
-    const projects = (await this.projects.listProjects(params.actor, { limit: 200 })).items;
-    const iprList = await this.ipr.listRequestsPipeline(params.actor);
+    const programmes = await this.repos.programmes.list();
+    const progCodeMap = new Map(programmes.map((p) => [p.id, p.code]));
+
+    const projects = (
+      await this.projects.listProjects(params.actor, {
+        programmeId: params.programmeId && params.programmeId !== 'ALL' ? params.programmeId : undefined,
+        verticalId: params.verticalId && params.verticalId !== 'ALL' ? params.verticalId : undefined,
+        category: params.projectCategory && params.projectCategory !== 'ALL' ? params.projectCategory : undefined,
+        limit: 200,
+      })
+    ).items;
+
+    const projectIds = new Set(projects.map((p) => p.id));
+    const iprList = (await this.ipr.listRequestsPipeline(params.actor)).filter((r) =>
+      projectIds.has(r.projectId)
+    );
+
+    const understandingAgg = this.monitoring.understanding
+      ? await this.monitoring.understanding.getEvidenceAggregates(params.actor.user.instituteId)
+      : null;
 
     const rows = projects.map((p) => ({
       code: p.code,
       title: p.title,
-      department: p.departmentId,
+      programme: progCodeMap.get(p.programmeId) ?? p.programmeId,
+      projectCategory: p.category,
+      primaryVertical: p.primaryVertical,
       status: p.status,
+      healthStatus: p.currentHealthStatus ?? 'NOT_STARTED',
       ipHold: p.ipHold ? 'YES' : 'NO',
       visibility: p.visibility,
       quarter: params.quarter,
-      category: params.category,
+      iicCategory: params.category,
     }));
 
-    const header = 'code,title,department,status,ipHold,visibility,quarter,category';
+    const header = 'code,title,programme,projectCategory,primaryVertical,status,healthStatus,ipHold,visibility,quarter,iicCategory';
     const csvContent = [
       header,
       ...rows.map((r) => Object.values(r).map((v) => JSON.stringify(v)).join(',')),
     ].join('\n');
 
+    const uaSummaryLine = understandingAgg
+      ? `<p>Software Understanding Aggregates: ${understandingAgg.softwareProjectsAnalysed} projects analysed, ${understandingAgg.totalCompletedRuns} completed runs, ${understandingAgg.projectsWithAdvisoryFindings} project(s) with advisory findings (no source/graph content included).</p>`
+      : '';
+
     const pdfHtml = `<!doctype html><html><head><meta charset="utf-8"><title>IIC Evidence Pack</title></head><body>
 <h1>IIC Launchpad — Evidence Pack (${params.quarter} · ${activeRubric?.cycle ?? '2026-27'})</h1>
-<p>Generated by: ${params.actor.user.name} | Category: ${params.category} | Projects: ${rows.length} | IPR Requests: ${iprList.length}</p>
-<p>Hidden projects outside caller scope (total only): ${dashboard.hiddenProjectsTotalOnly}</p>
-<table><thead><tr><th>Code</th><th>Title</th><th>Dept</th><th>Status</th><th>IP Hold</th></tr></thead>
-<tbody>${rows.map((r) => `<tr><td>${r.code}</td><td>${r.title}</td><td>${r.department}</td><td>${r.status}</td><td>${r.ipHold}</td></tr>`).join('')}</tbody></table>
+<p>Generated by: ${params.actor.user.name} | IIC Category: ${params.category} | Programme: ${params.programmeId ?? 'ALL'} | Vertical: ${params.verticalId ?? 'ALL'} | Project Category: ${params.projectCategory ?? 'ALL'}</p>
+<p>Projects: ${rows.length} | IPR Requests: ${iprList.length} | Hidden outside scope (total only): ${dashboard.hiddenProjectsTotalOnly}</p>
+${uaSummaryLine}
+<table><thead><tr><th>Code</th><th>Title</th><th>Programme</th><th>Category</th><th>Vertical</th><th>Status</th><th>Health</th><th>IP Hold</th></tr></thead>
+<tbody>${rows.map((r) => `<tr><td>${r.code}</td><td>${r.title}</td><td>${r.programme}</td><td>${r.projectCategory}</td><td>${r.primaryVertical}</td><td>${r.status}</td><td>${r.healthStatus}</td><td>${r.ipHold}</td></tr>`).join('')}</tbody></table>
 </body></html>`;
 
     const sha256 = await sha256String(csvContent);
@@ -653,8 +821,18 @@ export class AdminService {
       cycle: activeRubric?.cycle ?? '2026-27',
       quarter: params.quarter,
       category: params.category,
+      programmeId: params.programmeId ?? 'ALL',
+      verticalId: params.verticalId ?? 'ALL',
+      projectCategory: params.projectCategory ?? 'ALL',
       generatedBy: params.actor.user.id,
-      filters: { quarter: params.quarter, category: params.category, scopeKey: dashboard.scopeKey },
+      filters: {
+        quarter: params.quarter,
+        category: params.category,
+        programmeId: params.programmeId ?? 'ALL',
+        verticalId: params.verticalId ?? 'ALL',
+        projectCategory: params.projectCategory ?? 'ALL',
+        scopeKey: dashboard.scopeKey,
+      },
       expiresAt,
       rowCount: rows.length,
       pdfHtml,
@@ -673,12 +851,127 @@ export class AdminService {
             action: 'GENERATED_EVIDENCE_PACK',
             recordType: 'EXPORT',
             recordId: record.id,
-            after: { quarter: params.quarter, category: params.category, rowCount: rows.length, sha256 },
+            after: {
+              quarter: params.quarter,
+              category: params.category,
+              programmeId: params.programmeId ?? 'ALL',
+              verticalId: params.verticalId ?? 'ALL',
+              projectCategory: params.projectCategory ?? 'ALL',
+              rowCount: rows.length,
+              sha256,
+            },
           },
         };
       },
     });
     return record;
+  }
+
+  // Config-driven CRUD for Programmes, Verticals, MetadataSchemas, IprRoutingRules, and ExpertProfiles.
+  private assertConfigAdmin(actor: SessionActor): void {
+    const ok = actor.roleAssignments.some(
+      (a) => a.role === 'SUPER_ADMIN' || a.role === 'CONVENER' || a.role === 'IPR_COORDINATOR'
+    );
+    if (!ok) {
+      throw new AppError('FORBIDDEN', 'Only Super Admin, Convener, or IPR Coordinator can update configuration.');
+    }
+  }
+
+  async saveProgramme(
+    actor: SessionActor,
+    input: Omit<Programme, 'id' | 'instituteId' | 'createdAt' | 'updatedAt' | 'createdBy'> & { id?: string }
+  ): Promise<Programme> {
+    this.assertConfigAdmin(actor);
+    const at = nowUtcIso(this.clock);
+    const id = input.id ?? `prog-${input.code.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+    const existing = await this.repos.programmes.getById(id);
+    const record: Programme = {
+      ...input,
+      id,
+      instituteId: actor.user.instituteId,
+      createdAt: existing?.createdAt ?? at,
+      updatedAt: at,
+      createdBy: existing?.createdBy ?? actor.user.id,
+    };
+    this.invalidateDashboardCache();
+    return existing ? this.repos.programmes.update(record) : this.repos.programmes.insert(record);
+  }
+
+  async saveVertical(
+    actor: SessionActor,
+    input: Omit<Vertical, 'id' | 'instituteId' | 'createdAt' | 'updatedAt' | 'createdBy'> & { id?: string }
+  ): Promise<Vertical> {
+    this.assertConfigAdmin(actor);
+    const at = nowUtcIso(this.clock);
+    const id = input.id ?? `vert-${String(input.code).toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+    const existing = await this.repos.verticals.getById(id);
+    const record: Vertical = {
+      ...input,
+      id,
+      instituteId: actor.user.instituteId,
+      createdAt: existing?.createdAt ?? at,
+      updatedAt: at,
+      createdBy: existing?.createdBy ?? actor.user.id,
+    };
+    this.invalidateDashboardCache();
+    return existing ? this.repos.verticals.update(record) : this.repos.verticals.insert(record);
+  }
+
+  async saveMetadataSchema(
+    actor: SessionActor,
+    input: Omit<MetadataSchema, 'id' | 'instituteId' | 'createdAt' | 'updatedAt' | 'createdBy'> & { id?: string }
+  ): Promise<MetadataSchema> {
+    this.assertConfigAdmin(actor);
+    const at = nowUtcIso(this.clock);
+    const id = input.id ?? generateUuid();
+    const existing = await this.repos.metadataSchemas.getById(id);
+    const record: MetadataSchema = {
+      ...input,
+      id,
+      instituteId: actor.user.instituteId,
+      createdAt: existing?.createdAt ?? at,
+      updatedAt: at,
+      createdBy: existing?.createdBy ?? actor.user.id,
+    };
+    return existing ? this.repos.metadataSchemas.update(record) : this.repos.metadataSchemas.insert(record);
+  }
+
+  async saveRoutingRule(
+    actor: SessionActor,
+    input: Omit<IprRoutingRule, 'id' | 'instituteId' | 'createdAt' | 'updatedAt' | 'createdBy'> & { id?: string }
+  ): Promise<IprRoutingRule> {
+    this.assertConfigAdmin(actor);
+    const at = nowUtcIso(this.clock);
+    const id = input.id ?? generateUuid();
+    const existing = await this.repos.iprRoutingRules.getById(id);
+    const record: IprRoutingRule = {
+      ...input,
+      id,
+      instituteId: actor.user.instituteId,
+      createdAt: existing?.createdAt ?? at,
+      updatedAt: at,
+      createdBy: existing?.createdBy ?? actor.user.id,
+    };
+    return existing ? this.repos.iprRoutingRules.update(record) : this.repos.iprRoutingRules.insert(record);
+  }
+
+  async saveExpertProfile(
+    actor: SessionActor,
+    input: Omit<ExpertProfile, 'id' | 'instituteId' | 'createdAt' | 'updatedAt' | 'createdBy'> & { id?: string }
+  ): Promise<ExpertProfile> {
+    this.assertConfigAdmin(actor);
+    const at = nowUtcIso(this.clock);
+    const id = input.id ?? `expert-prof-${input.userId}`;
+    const existing = await this.repos.expertProfiles.getById(id);
+    const record: ExpertProfile = {
+      ...input,
+      id,
+      instituteId: actor.user.instituteId,
+      createdAt: existing?.createdAt ?? at,
+      updatedAt: at,
+      createdBy: existing?.createdBy ?? actor.user.id,
+    };
+    return existing ? this.repos.expertProfiles.update(record) : this.repos.expertProfiles.insert(record);
   }
 
   // C6: Rubric configuration per IIC cycle
@@ -774,7 +1067,32 @@ export class AdminService {
     const req = await this.repos.dataPrincipalRequests.getById(requestId);
     if (!req) throw new AppError('NOT_FOUND', 'Data principal request not found.');
     const at = nowUtcIso(this.clock);
-    await this.repos.auditEvents.anonymiseActorForErasure(req.userId);
+    const existingProfile = await this.repos.userProfiles.getById(req.userId);
+    if (existingProfile) {
+      await this.repos.userProfiles.update({
+        ...existingProfile,
+        name: 'Erased User',
+        email: 'erased@redacted.invalid',
+        initials: 'EU',
+        erased: true,
+        erasedAt: at,
+        updatedAt: at,
+      });
+    } else {
+      await this.repos.userProfiles.insert({
+        id: req.userId,
+        userId: req.userId,
+        instituteId: req.instituteId,
+        createdAt: at,
+        updatedAt: at,
+        createdBy: actor.user.id,
+        email: 'erased@redacted.invalid',
+        name: 'Erased User',
+        initials: 'EU',
+        erased: true,
+        erasedAt: at,
+      });
+    }
     await this.repos.users.softDelete(req.userId, at);
     return this.repos.dataPrincipalRequests.update({
       ...req,
@@ -782,5 +1100,135 @@ export class AdminService {
       resolvedAt: at,
       updatedAt: at,
     });
+  }
+
+  // Monitoring dashboards & configuration CRUD (§8, §9, §10)
+  async getHealthDashboard(actor: SessionActor) {
+    if (!this.monitoring.health) {
+      throw new AppError('INTERNAL_ERROR', 'HealthService is not configured.');
+    }
+    return this.monitoring.health.getNeedsAttention(actor);
+  }
+
+  async getCheckInDashboard(actor: SessionActor) {
+    const todayIst = toIstCalendarDate(nowUtcIso(this.clock));
+    const allProjects = (await this.repos.projects.list()).filter(
+      (p) => p.instituteId === actor.user.instituteId && !p.deletedAt
+    );
+    const visible = filterByScope(actor, 'checkin.status.view', allProjects, projectToPolicyResource);
+    const visibleIds = new Set(visible.map((p) => p.id));
+    const checkIns = (await this.repos.checkIns.list()).filter((c) => visibleIds.has(c.projectId));
+    const byStatus: Record<string, number> = {};
+    for (const c of checkIns) byStatus[c.status] = (byStatus[c.status] ?? 0) + 1;
+    return {
+      totalCheckInsInScope: checkIns.length,
+      byStatus,
+      hiddenProjectsTotalOnly: Math.max(0, allProjects.length - visible.length),
+      overdueProjects: Array.from(
+        new Set(
+          checkIns
+            .filter((c) => c.status === 'MISSED' || (c.status === 'SCHEDULED' && c.dueOn < todayIst))
+            .map((c) => c.projectId)
+        )
+      ),
+    };
+  }
+
+  async getGitActivityDashboard(actor: SessionActor) {
+    const allProjects = (await this.repos.projects.list()).filter(
+      (p) => p.instituteId === actor.user.instituteId && !p.deletedAt
+    );
+    const visible = filterByScope(actor, 'git.activity.view', allProjects, projectToPolicyResource);
+    const visibleIds = new Set(visible.map((p) => p.id));
+    const links = (await this.repos.gitLinks.list()).filter((l) => visibleIds.has(l.projectId) && l.active);
+    const events = (await this.repos.activityEvents.list()).filter(
+      (e) => visibleIds.has(e.projectId) && e.source === 'GITHUB'
+    );
+    const countsByType: Record<string, number> = {};
+    for (const e of events) countsByType[e.type] = (countsByType[e.type] ?? 0) + 1;
+    return {
+      linkedReposCount: links.length,
+      publicReposOnIpHold: links.filter((l) => l.isPublic && visible.find((p) => p.id === l.projectId)?.ipHold).length,
+      failingSyncs: links.filter((l) => l.consecutiveErrors >= 3).length,
+      countsByType,
+      hiddenProjectsTotalOnly: Math.max(0, allProjects.length - visible.length),
+    };
+  }
+
+  async saveActivityProfile(
+    actor: SessionActor,
+    input: Omit<ActivityProfile, 'id' | 'instituteId' | 'createdAt' | 'updatedAt' | 'createdBy'> & { id?: string }
+  ): Promise<ActivityProfile> {
+    this.assertConfigAdmin(actor);
+    const at = nowUtcIso(this.clock);
+    const id = input.id ?? `ap-${input.category.toLowerCase()}-${actor.user.instituteId}`;
+    const existing = await this.repos.activityProfiles.getById(id);
+    const record: ActivityProfile = {
+      ...input,
+      id,
+      instituteId: actor.user.instituteId,
+      createdAt: existing?.createdAt ?? at,
+      updatedAt: at,
+      createdBy: existing?.createdBy ?? actor.user.id,
+    };
+    return existing ? this.repos.activityProfiles.update(record) : this.repos.activityProfiles.insert(record);
+  }
+
+  async saveHealthRule(
+    actor: SessionActor,
+    input: Omit<HealthRule, 'id' | 'instituteId' | 'createdAt' | 'updatedAt' | 'createdBy'> & { id?: string }
+  ): Promise<HealthRule> {
+    this.assertConfigAdmin(actor);
+    const at = nowUtcIso(this.clock);
+    const id = input.id ?? `hr-${input.scopeType.toLowerCase()}-${input.scopeId}`;
+    const existing = await this.repos.healthRules.getById(id);
+    const record: HealthRule = {
+      ...input,
+      id,
+      instituteId: actor.user.instituteId,
+      createdAt: existing?.createdAt ?? at,
+      updatedAt: at,
+      createdBy: existing?.createdBy ?? actor.user.id,
+    };
+    return existing ? this.repos.healthRules.update(record) : this.repos.healthRules.insert(record);
+  }
+
+  async saveCheckInSchedule(
+    actor: SessionActor,
+    input: Omit<CheckInSchedule, 'id' | 'instituteId' | 'createdAt' | 'updatedAt' | 'createdBy'> & { id?: string }
+  ): Promise<CheckInSchedule> {
+    this.assertConfigAdmin(actor);
+    const at = nowUtcIso(this.clock);
+    const id = input.id ?? `cis-${input.scopeType.toLowerCase()}-${input.scopeId}`;
+    const existing = await this.repos.checkInSchedules.getById(id);
+    const record: CheckInSchedule = {
+      ...input,
+      id,
+      instituteId: actor.user.instituteId,
+      createdAt: existing?.createdAt ?? at,
+      updatedAt: at,
+      createdBy: existing?.createdBy ?? actor.user.id,
+    };
+    return existing ? this.repos.checkInSchedules.update(record) : this.repos.checkInSchedules.insert(record);
+  }
+
+  async saveGitConfig(
+    actor: SessionActor,
+    input: Omit<GitConfig, 'id' | 'instituteId' | 'createdAt' | 'updatedAt' | 'createdBy'> & { id?: string }
+  ): Promise<GitConfig> {
+    const isSuper = actor.roleAssignments.some((a) => a.role === 'SUPER_ADMIN');
+    if (!isSuper) throw new AppError('FORBIDDEN', 'Only Super Admin can update Git integration config.');
+    const at = nowUtcIso(this.clock);
+    const id = input.id ?? `gitcfg-${actor.user.instituteId}`;
+    const existing = await this.repos.gitConfigs.getById(id);
+    const record: GitConfig = {
+      ...input,
+      id,
+      instituteId: actor.user.instituteId,
+      createdAt: existing?.createdAt ?? at,
+      updatedAt: at,
+      createdBy: existing?.createdBy ?? actor.user.id,
+    };
+    return existing ? this.repos.gitConfigs.update(record) : this.repos.gitConfigs.insert(record);
   }
 }

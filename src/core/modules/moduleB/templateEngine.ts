@@ -5,7 +5,7 @@ import { generateUuid } from '../../crypto';
 import { AppError } from '../../errors';
 import { RepositoryBundle } from '../../repositories/interfaces';
 import { nowUtcIso, toIstCalendarDate } from '../../time';
-import { IprStage, IprType, SessionActor, TemplateSection, TemplateVersion } from '../../types';
+import { IprStage, IprType, ProjectCategory, SessionActor, TemplateSection, TemplateVersion } from '../../types';
 
 const BOUNDARY_STAGES: ReadonlySet<IprStage> = new Set([
   'DRAFT_IDEA',
@@ -19,19 +19,33 @@ export class TemplateEngine {
     private readonly clock: () => Date = () => new Date()
   ) {}
 
-  async listTemplates(filingType?: IprType): Promise<TemplateVersion[]> {
+  async listTemplates(filingType?: IprType, category?: ProjectCategory): Promise<TemplateVersion[]> {
     const all = await this.repos.templateVersions.list();
     return all
-      .filter((t) => !filingType || t.filingType === filingType)
+      .filter((t) => (!filingType || t.filingType === filingType) && (!category || !t.category || t.category === category))
       .sort((a, b) => a.filingType.localeCompare(b.filingType) || a.stage - b.stage || b.version - a.version);
   }
 
-  async getLatestPublished(filingType: IprType, stage: 1 | 2): Promise<TemplateVersion | null> {
-    const all = await this.listTemplates(filingType);
-    const matching = all
-      .filter((t) => t.stage === stage && t.published)
+  // Prefers category-specific published template (e.g. COPYRIGHT/SOFTWARE, PATENT/HARDWARE)
+  // and falls back to generic published template for the filingType.
+  async getLatestPublished(
+    filingType: IprType,
+    stage: 1 | 2,
+    category?: ProjectCategory
+  ): Promise<TemplateVersion | null> {
+    const all = await this.repos.templateVersions.list();
+    const candidates = all.filter((t) => t.filingType === filingType && t.stage === stage && t.published);
+    if (category) {
+      const exact = candidates
+        .filter((t) => t.category === category)
+        .sort((a, b) => b.version - a.version);
+      if (exact.length > 0) return exact[0];
+    }
+    const generic = candidates
+      .filter((t) => !t.category)
       .sort((a, b) => b.version - a.version);
-    return matching[0] ?? null;
+    if (generic.length > 0) return generic[0];
+    return candidates.sort((a, b) => b.version - a.version)[0] ?? null;
   }
 
   async checkForNewerVersion(pinnedTemplateId: string): Promise<{
@@ -41,7 +55,7 @@ export class TemplateEngine {
   }> {
     const current = await this.repos.templateVersions.getById(pinnedTemplateId);
     if (!current) return { newerAvailable: false, current: null, latest: null };
-    const latest = await this.getLatestPublished(current.filingType, current.stage);
+    const latest = await this.getLatestPublished(current.filingType, current.stage, current.category);
     const newerAvailable = Boolean(latest && latest.version > current.version);
     return { newerAvailable, current, latest };
   }
@@ -54,6 +68,7 @@ export class TemplateEngine {
     actor: SessionActor;
     templateKey: string;
     filingType: IprType;
+    category?: ProjectCategory;
     stage: 1 | 2;
     title: string;
     notice?: string;
@@ -79,6 +94,7 @@ export class TemplateEngine {
       createdBy: params.actor.user.id,
       templateKey: params.templateKey,
       filingType: params.filingType,
+      category: params.category,
       stage: params.stage,
       version: nextVersion,
       title: params.title.trim(),

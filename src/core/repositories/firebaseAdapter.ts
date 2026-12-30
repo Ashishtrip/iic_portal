@@ -34,40 +34,68 @@ import {
 } from 'firebase/storage';
 import { AppError } from '../errors';
 import {
+  ActivityEvent,
+  ActivityProfile,
+  AnalysisPolicy,
   Approval,
   AuditEvent,
+  CheckIn,
+  CheckInAmendment,
+  CheckInSchedule,
   Comment,
   ConsentRecord,
+  ContributionSummary,
   DataPrincipalRequest,
   DeadlineRule,
   Department,
   EvidenceExport,
+  ExpertProfile,
+  FairnessFlag,
   FeeRule,
   FileRecord,
   FileVersion,
+  GitConfig,
+  GitIdentity,
+  GitLink,
   Grant,
+  GraphArtifact,
+  GraphDiff,
+  HealthRule,
+  HealthSnapshot,
   IdempotencyRecord,
   Institute,
   IprDraft,
   IprInventor,
   IprRequest,
   IprReview,
+  IprRoutingRule,
   JobRun,
+  MetadataSchema,
   Milestone,
   NotificationPreference,
   NotificationRecord,
+  Programme,
   Project,
   ProjectMember,
   RoleAssignment,
   RubricConfig,
+  StudentProfile,
   TemplateVersion,
   Theme,
+  UnderstandingRun,
   User,
+  UserProfile,
+  Vertical,
 } from '../types';
 import {
+  ActivityEventRepository,
   AuditEventRepository,
   BaseRepository,
+  CheckInRepository,
   FileVersionRepository,
+  GraphArtifactRepository,
+  GraphDiffRepository,
+  HealthSnapshotRepository,
   IprDraftRepository,
   IprRequestRepository,
   ProjectRepository,
@@ -75,7 +103,10 @@ import {
   SignedDownloadResult,
   StorageAdapter,
   StorageObject,
+  UnderstandingCacheStore,
+  UnderstandingRunRepository,
   UserRepository,
+  WebhookDeliveryStore,
 } from './interfaces';
 import { formatUtcAsIst } from '../time';
 
@@ -93,8 +124,14 @@ export interface FirebaseAdapterConfig {
 export const FIRESTORE_COLLECTIONS = {
   institutes: 'institutes',
   departments: 'departments',
+  programmes: 'programmes',
+  verticals: 'verticals',
+  metadataSchemas: 'metadata_schemas',
   themes: 'themes',
   users: 'users',
+  userProfiles: 'user_profiles',
+  studentProfiles: 'student_profiles',
+  expertProfiles: 'expert_profiles',
   roleAssignments: 'role_assignments',
   grants: 'grants',
   projects: 'projects',
@@ -104,6 +141,7 @@ export const FIRESTORE_COLLECTIONS = {
   files: 'files',
   fileVersions: 'file_versions',
   iprRequests: 'ipr_requests',
+  iprRoutingRules: 'ipr_routing_rules',
   iprInventors: 'ipr_inventors',
   iprDrafts: 'ipr_drafts',
   iprReviews: 'ipr_reviews',
@@ -120,6 +158,26 @@ export const FIRESTORE_COLLECTIONS = {
   jobs: 'jobs',
   exports: 'exports',
   idempotency: 'idempotency_keys',
+  // Repo Monitoring (§12)
+  activityEvents: 'activity_events',
+  gitConfigs: 'git_configs',
+  gitLinks: 'git_links',
+  gitIdentities: 'git_identities',
+  contributionSummaries: 'contribution_summaries',
+  fairnessFlags: 'fairness_flags',
+  checkInSchedules: 'checkin_schedules',
+  checkIns: 'checkins',
+  checkInAmendments: 'checkin_amendments',
+  activityProfiles: 'activity_profiles',
+  healthRules: 'health_rules',
+  healthSnapshots: 'health_snapshots',
+  webhookDeliveries: 'webhook_deliveries',
+  // Project Understanding
+  understandingPolicies: 'understanding_policies',
+  understandingRuns: 'understanding_runs',
+  graphArtifacts: 'graph_artifacts',
+  graphDiffs: 'graph_diffs',
+  understandingCache: 'understanding_cache',
 } as const;
 
 class FirestoreBaseRepository<T extends { id: string }> implements BaseRepository<T> {
@@ -134,7 +192,7 @@ class FirestoreBaseRepository<T extends { id: string }> implements BaseRepositor
   }
 
   async list(): Promise<T[]> {
-    const snap = await getDocs(collection(this.db, this.collectionName));
+    const snap = await getDocs(query(collection(this.db, this.collectionName), limit(250)));
     return snap.docs.map((d) => d.data() as T);
   }
 
@@ -187,6 +245,30 @@ class FirestoreProjectRepository extends FirestoreBaseRepository<Project> implem
           .join(' ')
           .toLowerCase()
           .includes(term);
+      });
+  }
+
+  async listByProgrammeAndStatus(
+    instituteId: string,
+    programmeId?: string,
+    status?: Project['status']
+  ): Promise<Project[]> {
+    const snap = await getDocs(
+      query(collection(this.db, this.collectionName), where('instituteId', '==', instituteId))
+    );
+    return snap.docs
+      .map((d) => d.data() as Project)
+      .filter((p) => {
+        if (p.deletedAt) return false;
+        if (
+          programmeId &&
+          p.programmeId !== programmeId &&
+          !(p.coProgrammeIds ?? []).includes(programmeId)
+        ) {
+          return false;
+        }
+        if (status && p.status !== status) return false;
+        return true;
       });
   }
 
@@ -374,22 +456,9 @@ class FirestoreAuditEventRepository implements AuditEventRepository {
     throw new AppError('IMMUTABLE_RECORD', 'audit_events is append-only.');
   }
 
-  async anonymiseActorForErasure(userId: string): Promise<number> {
-    const snap = await getDocs(
-      query(collection(this.db, FIRESTORE_COLLECTIONS.auditEvents), where('actorId', '==', userId))
-    );
-    let count = 0;
-    for (const d of snap.docs) {
-      const row = d.data() as AuditEvent;
-      await setDoc(doc(this.db, FIRESTORE_COLLECTIONS.auditEvents, row.id), {
-        ...row,
-        actorName: 'Erased User',
-        ip: '0.0.0.0',
-        anonymised: true,
-      });
-      count += 1;
-    }
-    return count;
+  async anonymiseActorForErasure(_userId: string): Promise<number> {
+    // audit_events is strictly immutable; PII erasure updates mutable user_profiles instead.
+    return 0;
   }
 }
 
@@ -415,6 +484,132 @@ class FirestoreIprRequestRepository
       query(collection(this.db, this.collectionName), where('projectId', '==', projectId))
     );
     return snap.docs.map((d) => d.data() as IprRequest);
+  }
+}
+
+class FirestoreActivityEventRepository implements ActivityEventRepository {
+  constructor(private readonly db: Firestore) {}
+
+  async getById(id: string): Promise<ActivityEvent | null> {
+    const snap = await getDoc(doc(this.db, FIRESTORE_COLLECTIONS.activityEvents, id));
+    return snap.exists() ? (snap.data() as ActivityEvent) : null;
+  }
+
+  async list(): Promise<ActivityEvent[]> {
+    const snap = await getDocs(collection(this.db, FIRESTORE_COLLECTIONS.activityEvents));
+    return snap.docs
+      .map((d) => d.data() as ActivityEvent)
+      .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
+  }
+
+  async listByProject(projectId: string): Promise<ActivityEvent[]> {
+    const snap = await getDocs(
+      query(collection(this.db, FIRESTORE_COLLECTIONS.activityEvents), where('projectId', '==', projectId))
+    );
+    return snap.docs
+      .map((d) => d.data() as ActivityEvent)
+      .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
+  }
+
+  async findByExternalEventId(projectId: string, externalEventId: string): Promise<ActivityEvent | null> {
+    const snap = await getDocs(
+      query(
+        collection(this.db, FIRESTORE_COLLECTIONS.activityEvents),
+        where('projectId', '==', projectId),
+        where('externalEventId', '==', externalEventId)
+      )
+    );
+    return snap.empty ? null : (snap.docs[0].data() as ActivityEvent);
+  }
+
+  async insert(item: ActivityEvent): Promise<ActivityEvent> {
+    await setDoc(doc(this.db, FIRESTORE_COLLECTIONS.activityEvents, item.id), item);
+    return item;
+  }
+
+  async update(_item: ActivityEvent): Promise<never> {
+    throw new AppError('IMMUTABLE_RECORD', 'activity_events is insert-only.');
+  }
+
+  async delete(_id: string): Promise<never> {
+    throw new AppError('IMMUTABLE_RECORD', 'activity_events is insert-only.');
+  }
+}
+
+class FirestoreCheckInRepository extends FirestoreBaseRepository<CheckIn> implements CheckInRepository {
+  async listByProject(projectId: string): Promise<CheckIn[]> {
+    const snap = await getDocs(query(collection(this.db, this.collectionName), where('projectId', '==', projectId)));
+    return snap.docs.map((d) => d.data() as CheckIn).sort((a, b) => b.dueOn.localeCompare(a.dueOn));
+  }
+
+  async listByMentor(mentorId: string): Promise<CheckIn[]> {
+    const snap = await getDocs(
+      query(collection(this.db, this.collectionName), where('mentorId', '==', mentorId), limit(250))
+    );
+    return snap.docs.map((d) => d.data() as CheckIn).sort((a, b) => b.dueOn.localeCompare(a.dueOn));
+  }
+}
+
+class FirestoreHealthSnapshotRepository implements HealthSnapshotRepository {
+  constructor(private readonly db: Firestore) {}
+
+  async getById(id: string): Promise<HealthSnapshot | null> {
+    const snap = await getDoc(doc(this.db, FIRESTORE_COLLECTIONS.healthSnapshots, id));
+    return snap.exists() ? (snap.data() as HealthSnapshot) : null;
+  }
+
+  async list(): Promise<HealthSnapshot[]> {
+    const snap = await getDocs(collection(this.db, FIRESTORE_COLLECTIONS.healthSnapshots));
+    return snap.docs
+      .map((d) => d.data() as HealthSnapshot)
+      .sort((a, b) => b.computedAt.localeCompare(a.computedAt));
+  }
+
+  async listByProject(projectId: string): Promise<HealthSnapshot[]> {
+    const snap = await getDocs(
+      query(collection(this.db, FIRESTORE_COLLECTIONS.healthSnapshots), where('projectId', '==', projectId))
+    );
+    return snap.docs
+      .map((d) => d.data() as HealthSnapshot)
+      .sort((a, b) => b.computedAt.localeCompare(a.computedAt));
+  }
+
+  async getLatestForProject(projectId: string): Promise<HealthSnapshot | null> {
+    const list = await this.listByProject(projectId);
+    return list[0] ?? null;
+  }
+
+  async insert(item: HealthSnapshot): Promise<HealthSnapshot> {
+    await setDoc(doc(this.db, FIRESTORE_COLLECTIONS.healthSnapshots, item.id), item);
+    return item;
+  }
+
+  async update(_item: HealthSnapshot): Promise<never> {
+    throw new AppError('IMMUTABLE_RECORD', 'health_snapshots is insert-only.');
+  }
+
+  async delete(_id: string): Promise<never> {
+    throw new AppError('IMMUTABLE_RECORD', 'health_snapshots is insert-only.');
+  }
+}
+
+class FirestoreUnderstandingRunRepository
+  extends FirestoreBaseRepository<UnderstandingRun>
+  implements UnderstandingRunRepository
+{
+  private readonly terminalStatuses = new Set(['COMPLETED', 'FAILED', 'CANCELLED']);
+
+  async update(item: UnderstandingRun): Promise<UnderstandingRun> {
+    const existing = await this.getById(item.id);
+    if (existing && this.terminalStatuses.has(existing.status)) {
+      throw new AppError('IMMUTABLE_RECORD', `understanding_runs/${item.id} is terminal and immutable.`);
+    }
+    return super.update(item);
+  }
+
+  async listByProject(projectId: string): Promise<UnderstandingRun[]> {
+    const snap = await getDocs(query(collection(this.db, this.collectionName), where('projectId', '==', projectId)));
+    return snap.docs.map((d) => d.data() as UnderstandingRun).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
   }
 }
 
@@ -500,8 +695,14 @@ export function createFirebaseAdapter(config: FirebaseAdapterConfig): FirebaseAd
   const repositories: RepositoryBundle = {
     institutes: new FirestoreBaseRepository<Institute>(db, FIRESTORE_COLLECTIONS.institutes),
     departments: new FirestoreBaseRepository<Department>(db, FIRESTORE_COLLECTIONS.departments),
+    programmes: new FirestoreBaseRepository<Programme>(db, FIRESTORE_COLLECTIONS.programmes),
+    verticals: new FirestoreBaseRepository<Vertical>(db, FIRESTORE_COLLECTIONS.verticals),
+    metadataSchemas: new FirestoreBaseRepository<MetadataSchema>(db, FIRESTORE_COLLECTIONS.metadataSchemas),
     themes: new FirestoreBaseRepository<Theme>(db, FIRESTORE_COLLECTIONS.themes),
     users: new FirestoreUserRepository(db, FIRESTORE_COLLECTIONS.users),
+    userProfiles: new FirestoreBaseRepository<UserProfile>(db, FIRESTORE_COLLECTIONS.userProfiles),
+    studentProfiles: new FirestoreBaseRepository<StudentProfile>(db, FIRESTORE_COLLECTIONS.studentProfiles),
+    expertProfiles: new FirestoreBaseRepository<ExpertProfile>(db, FIRESTORE_COLLECTIONS.expertProfiles),
     roleAssignments: new FirestoreBaseRepository<RoleAssignment>(db, FIRESTORE_COLLECTIONS.roleAssignments),
     grants: new FirestoreBaseRepository<Grant>(db, FIRESTORE_COLLECTIONS.grants),
     projects: new FirestoreProjectRepository(db, FIRESTORE_COLLECTIONS.projects),
@@ -511,6 +712,7 @@ export function createFirebaseAdapter(config: FirebaseAdapterConfig): FirebaseAd
     files: new FirestoreBaseRepository<FileRecord>(db, FIRESTORE_COLLECTIONS.files),
     fileVersions: new FirestoreFileVersionRepository(db),
     iprRequests: new FirestoreIprRequestRepository(db, FIRESTORE_COLLECTIONS.iprRequests),
+    iprRoutingRules: new FirestoreBaseRepository<IprRoutingRule>(db, FIRESTORE_COLLECTIONS.iprRoutingRules),
     iprInventors: new FirestoreBaseRepository<IprInventor>(db, FIRESTORE_COLLECTIONS.iprInventors),
     iprDrafts: new FirestoreIprDraftRepository(db),
     iprReviews: new FirestoreBaseRepository<IprReview>(db, FIRESTORE_COLLECTIONS.iprReviews),
@@ -541,6 +743,86 @@ export function createFirebaseAdapter(config: FirebaseAdapterConfig): FirebaseAd
         await setDoc(doc(db, FIRESTORE_COLLECTIONS.idempotency, record.key), record);
       },
     },
+    activityEvents: new FirestoreActivityEventRepository(db),
+    gitConfigs: new FirestoreBaseRepository<GitConfig>(db, FIRESTORE_COLLECTIONS.gitConfigs),
+    gitLinks: new FirestoreBaseRepository<GitLink>(db, FIRESTORE_COLLECTIONS.gitLinks),
+    gitIdentities: new FirestoreBaseRepository<GitIdentity>(db, FIRESTORE_COLLECTIONS.gitIdentities),
+    contributionSummaries: new FirestoreBaseRepository<ContributionSummary>(
+      db,
+      FIRESTORE_COLLECTIONS.contributionSummaries
+    ),
+    fairnessFlags: new FirestoreBaseRepository<FairnessFlag>(db, FIRESTORE_COLLECTIONS.fairnessFlags),
+    checkInSchedules: new FirestoreBaseRepository<CheckInSchedule>(db, FIRESTORE_COLLECTIONS.checkInSchedules),
+    checkIns: new FirestoreCheckInRepository(db, FIRESTORE_COLLECTIONS.checkIns),
+    checkInAmendments: new FirestoreBaseRepository<CheckInAmendment>(db, FIRESTORE_COLLECTIONS.checkInAmendments),
+    activityProfiles: new FirestoreBaseRepository<ActivityProfile>(db, FIRESTORE_COLLECTIONS.activityProfiles),
+    healthRules: new FirestoreBaseRepository<HealthRule>(db, FIRESTORE_COLLECTIONS.healthRules),
+    healthSnapshots: new FirestoreHealthSnapshotRepository(db),
+    webhookDeliveries: {
+      async has(deliveryId: string) {
+        const snap = await getDoc(doc(db, FIRESTORE_COLLECTIONS.webhookDeliveries, deliveryId));
+        return snap.exists();
+      },
+      async mark(deliveryId: string, receivedAt: string) {
+        await setDoc(doc(db, FIRESTORE_COLLECTIONS.webhookDeliveries, deliveryId), { id: deliveryId, receivedAt });
+      },
+      async count() {
+        const snap = await getDocs(collection(db, FIRESTORE_COLLECTIONS.webhookDeliveries));
+        return snap.size;
+      },
+      async purgeOlderThan(cutoffIso: string) {
+        const snap = await getDocs(
+          query(collection(db, FIRESTORE_COLLECTIONS.webhookDeliveries), where('receivedAt', '<', cutoffIso))
+        );
+        for (const d of snap.docs) {
+          await deleteDoc(doc(db, FIRESTORE_COLLECTIONS.webhookDeliveries, d.id));
+        }
+        return snap.size;
+      },
+    } satisfies WebhookDeliveryStore,
+    understandingPolicies: new FirestoreBaseRepository<AnalysisPolicy>(
+      db,
+      FIRESTORE_COLLECTIONS.understandingPolicies
+    ),
+    understandingRuns: new FirestoreUnderstandingRunRepository(db, FIRESTORE_COLLECTIONS.understandingRuns),
+    graphArtifacts: {
+      async getByRunId(runId: string) {
+        const snap = await getDoc(doc(db, FIRESTORE_COLLECTIONS.graphArtifacts, runId));
+        return snap.exists() ? (snap.data() as GraphArtifact) : null;
+      },
+      async put(artifact: GraphArtifact) {
+        await setDoc(doc(db, FIRESTORE_COLLECTIONS.graphArtifacts, artifact.runId), artifact);
+        return artifact;
+      },
+      async delete(runId: string) {
+        await deleteDoc(doc(db, FIRESTORE_COLLECTIONS.graphArtifacts, runId));
+      },
+    } satisfies GraphArtifactRepository,
+    graphDiffs: {
+      async getById(id: string) {
+        const snap = await getDoc(doc(db, FIRESTORE_COLLECTIONS.graphDiffs, id));
+        return snap.exists() ? (snap.data() as GraphDiff) : null;
+      },
+      async put(diff: GraphDiff) {
+        await setDoc(doc(db, FIRESTORE_COLLECTIONS.graphDiffs, diff.id), diff);
+        return diff;
+      },
+      async listByProject(projectId: string) {
+        const snap = await getDocs(
+          query(collection(db, FIRESTORE_COLLECTIONS.graphDiffs), where('projectId', '==', projectId))
+        );
+        return snap.docs.map((d) => d.data() as GraphDiff);
+      },
+    } satisfies GraphDiffRepository,
+    understandingCache: {
+      async get(key: string) {
+        const snap = await getDoc(doc(db, FIRESTORE_COLLECTIONS.understandingCache, key));
+        return snap.exists() ? (snap.data() as { runId: string; storedAt: string }) : null;
+      },
+      async set(key: string, runId: string, storedAt: string) {
+        await setDoc(doc(db, FIRESTORE_COLLECTIONS.understandingCache, key), { runId, storedAt });
+      },
+    } satisfies UnderstandingCacheStore,
     snapshot() {
       // Firestore transactions use server-side atomic writes rather than memory snapshots.
       return null;

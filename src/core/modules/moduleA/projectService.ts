@@ -1,6 +1,7 @@
 // Module A: Project Repository & Collaboration Services (A1–A14).
 // Single visibility writer enforces IP Hold invariant (ipHold=true => PRIVATE).
 
+import { ActivityService } from '../../activity/activityService';
 import { generateUuid, sha256String } from '../../crypto';
 import { AppError } from '../../errors';
 import { DomainEventBus } from '../../events';
@@ -8,6 +9,10 @@ import { NotificationService } from '../../foundation/notificationService';
 import { allow, filterByScope } from '../../policy/policy';
 import { GitVisibilityChecker, RepositoryBundle } from '../../repositories/interfaces';
 import { isSafeHttpUrl, sanitizeRichText } from '../../sanitize';
+import {
+  validateMetadataAgainstSchema,
+  VERTICAL_MILESTONE_TEMPLATES,
+} from '../../schemas/metadataSchemas';
 import { UnitOfWork } from '../../tx/unitOfWork';
 import { nowUtcIso, toIstCalendarDate } from '../../time';
 import {
@@ -16,17 +21,22 @@ import {
   Milestone,
   PaginatedResult,
   Project,
+  ProjectCategory,
   ProjectMember,
   ProjectRole,
   ProjectStatus,
   SessionActor,
   ShowcaseSnapshot,
+  VerticalCode,
   Visibility,
 } from '../../types';
 
 export interface ProjectListFilter {
   query?: string;
-  departmentId?: string;
+  programmeId?: string;
+  verticalId?: string;
+  category?: ProjectCategory;
+  departmentId?: string; // Optional grouping filter
   themeId?: string;
   academicYear?: string;
   status?: ProjectStatus;
@@ -36,7 +46,26 @@ export interface ProjectListFilter {
   limit?: number;
 }
 
+export function projectToPolicyResource(project: Project) {
+  return {
+    instituteId: project.instituteId,
+    programmeId: project.programmeId,
+    coProgrammeIds: project.coProgrammeIds ?? [],
+    verticals: [project.primaryVertical, ...(project.secondaryVerticals ?? [])].filter(Boolean),
+    category: project.category,
+    departmentId: project.departmentId,
+    themeId: project.themeId,
+    projectId: project.id,
+    archived: project.archived,
+    ipHold: project.ipHold,
+    resourceType: 'PROJECT' as const,
+    resourceId: project.id,
+  };
+}
+
 export class ProjectService {
+  private activityService: ActivityService | null = null;
+
   constructor(
     private readonly repos: RepositoryBundle,
     private readonly notifications: NotificationService,
@@ -46,6 +75,36 @@ export class ProjectService {
     private readonly clock: () => Date = () => new Date()
   ) {}
 
+  setActivityService(activity: ActivityService): void {
+    this.activityService = activity;
+  }
+
+  private async validateMetadataForTarget(
+    instituteId: string,
+    targetType: 'CATEGORY' | 'VERTICAL',
+    targetCode: string,
+    data: Record<string, unknown>,
+    enforceRequired = true
+  ): Promise<void> {
+    const schemas = await this.repos.metadataSchemas.list();
+    const schema = schemas.find(
+      (s) =>
+        s.instituteId === instituteId &&
+        s.active &&
+        s.targetType === targetType &&
+        s.targetCode === targetCode
+    );
+    if (!schema) return;
+    const issues = validateMetadataAgainstSchema(schema, data, { enforceRequired });
+    if (issues.length > 0) {
+      throw new AppError(
+        'VALIDATION_FAILED',
+        `Metadata validation failed for ${targetType} ${targetCode}: ${issues.map((i) => i.message).join(' ')}`,
+        { targetType, targetCode, issues }
+      );
+    }
+  }
+
   async createProject(params: {
     actor: SessionActor;
     title: string;
@@ -54,15 +113,68 @@ export class ProjectService {
     themeId: string;
     sdgTags: string[];
     techTags?: string[];
-    departmentId: string;
+    programmeId: string;
+    coProgrammeIds?: string[];
+    departmentId?: string;
+    category: ProjectCategory;
+    categoryMetadata?: Record<string, unknown>;
+    primaryVertical: VerticalCode | string;
+    secondaryVerticals?: string[];
+    verticalMetadata?: Record<string, unknown>;
     academicYear: string;
+    term?: number;
     status?: ProjectStatus;
     mentorUserId?: string;
+    applyMilestoneTemplate?: boolean;
+    strictMetadata?: boolean;
     idempotencyKey?: string;
   }): Promise<Project> {
     if (!params.title.trim()) {
       throw new AppError('VALIDATION_FAILED', 'Project title is required.');
     }
+    if (!params.programmeId) {
+      throw new AppError('VALIDATION_FAILED', 'Primary programme (programmeId) is required.');
+    }
+    if (!params.category || !['SOFTWARE', 'HARDWARE', 'THESIS_WHITE_PAPER'].includes(params.category)) {
+      throw new AppError(
+        'VALIDATION_FAILED',
+        'Project category is required and must be SOFTWARE, HARDWARE, or THESIS_WHITE_PAPER.'
+      );
+    }
+    if (!params.primaryVertical) {
+      throw new AppError('VALIDATION_FAILED', 'Primary vertical is required.');
+    }
+
+    const catMeta = params.categoryMetadata ?? {};
+    const vertMeta = params.verticalMetadata ?? {};
+    const enforceReq = params.strictMetadata ?? Object.keys(catMeta).length > 0;
+    if (enforceReq) {
+      await this.validateMetadataForTarget(
+        params.actor.user.instituteId,
+        'CATEGORY',
+        params.category,
+        catMeta,
+        true
+      );
+    }
+    if (params.strictMetadata || params.verticalMetadata !== undefined) {
+      await this.validateMetadataForTarget(
+        params.actor.user.instituteId,
+        'VERTICAL',
+        params.primaryVertical,
+        vertMeta,
+        true
+      );
+    }
+
+    const programme = await this.repos.programmes.getById(params.programmeId);
+    const derivedDeptId = params.departmentId ?? programme?.schoolOrDepartmentId ?? undefined;
+    const coProgrammeIds = Array.from(
+      new Set((params.coProgrammeIds ?? []).filter((id) => id && id !== params.programmeId))
+    );
+    const secondaryVerticals = Array.from(
+      new Set((params.secondaryVerticals ?? []).filter((v) => v && v !== params.primaryVertical))
+    );
 
     const { result } = await this.uow.run({
       actor: params.actor,
@@ -85,8 +197,16 @@ export class ProjectService {
           themeId: params.themeId,
           sdgTags: params.sdgTags,
           techTags: params.techTags ?? [],
-          departmentId: params.departmentId,
+          programmeId: params.programmeId,
+          coProgrammeIds,
+          departmentId: derivedDeptId,
+          category: params.category,
+          categoryMetadata: catMeta,
+          primaryVertical: params.primaryVertical,
+          secondaryVerticals,
+          verticalMetadata: vertMeta,
           academicYear: params.academicYear,
+          term: params.term ?? 1,
           status: params.status ?? 'IDEA',
           visibility: 'PRIVATE', // Private by default (A5)
           ipHold: false,
@@ -119,7 +239,6 @@ export class ProjectService {
           removedAt: null,
         });
 
-        // Update caller's in-flight project role map for follow-up reads in same context.
         params.actor.projectRoles[project.id] = 'OWNER';
 
         if (params.mentorUserId && params.mentorUserId !== params.actor.user.id) {
@@ -143,13 +262,51 @@ export class ProjectService {
           }
         }
 
+        if (params.applyMilestoneTemplate) {
+          const verts = await this.repos.verticals.list();
+          const vertEntity = verts.find(
+            (v) => v.instituteId === project.instituteId && v.code === project.primaryVertical
+          );
+          const templateRows =
+            vertEntity?.milestoneTemplate ??
+            VERTICAL_MILESTONE_TEMPLATES[project.primaryVertical as VerticalCode] ??
+            [];
+          for (const row of templateRows) {
+            const due = new Date(this.clock().getTime() + row.order * 30 * 86400000)
+              .toISOString()
+              .slice(0, 10);
+            await this.repos.milestones.insert({
+              id: generateUuid(),
+              instituteId: project.instituteId,
+              createdAt: at,
+              updatedAt: at,
+              createdBy: params.actor.user.id,
+              projectId: project.id,
+              title: row.title,
+              ownerId: params.actor.user.id,
+              dueDate: due,
+              status: 'PENDING',
+              mentorReviewed: false,
+              reviewedBy: null,
+              reviewedAt: null,
+            });
+          }
+        }
+
         return {
           result: project,
           audit: {
             action: 'CREATED_PROJECT',
             recordType: 'PROJECT',
             recordId: project.id,
-            after: { code: project.code, departmentId: project.departmentId, visibility: project.visibility },
+            after: {
+              code: project.code,
+              programmeId: project.programmeId,
+              coProgrammeIds: project.coProgrammeIds,
+              category: project.category,
+              primaryVertical: project.primaryVertical,
+              visibility: project.visibility,
+            },
           },
         };
       },
@@ -177,14 +334,7 @@ export class ProjectService {
     if (!project || project.deletedAt) {
       throw new AppError('NOT_FOUND', 'Project not found.');
     }
-    const decision = allow(actor, 'project.dashboard.view', {
-      instituteId: project.instituteId,
-      departmentId: project.departmentId,
-      themeId: project.themeId,
-      projectId: project.id,
-      resourceType: 'PROJECT',
-      resourceId: project.id,
-    });
+    const decision = allow(actor, 'project.dashboard.view', projectToPolicyResource(project));
     if (!decision.allowed) {
       throw new AppError('NOT_FOUND', 'Project not found.');
     }
@@ -197,22 +347,28 @@ export class ProjectService {
   ): Promise<PaginatedResult<Project>> {
     const raw = filter.query
       ? await this.repos.projects.searchByText(actor.user.instituteId, filter.query)
-      : await this.repos.projects.listByDepartmentAndStatus(
+      : await this.repos.projects.listByProgrammeAndStatus(
           actor.user.instituteId,
-          filter.departmentId,
+          filter.programmeId,
           filter.status
         );
 
     // Build scope filter FIRST before counting or paginating!
-    let scoped = filterByScope(actor, 'project.dashboard.view', raw, (p) => ({
-      instituteId: p.instituteId,
-      departmentId: p.departmentId,
-      themeId: p.themeId,
-      projectId: p.id,
-      resourceType: 'PROJECT',
-      resourceId: p.id,
-    }));
+    let scoped = filterByScope(actor, 'project.dashboard.view', raw, projectToPolicyResource);
 
+    if (filter.programmeId) {
+      scoped = scoped.filter(
+        (p) => p.programmeId === filter.programmeId || (p.coProgrammeIds ?? []).includes(filter.programmeId!)
+      );
+    }
+    if (filter.verticalId) {
+      scoped = scoped.filter(
+        (p) => p.primaryVertical === filter.verticalId || (p.secondaryVerticals ?? []).includes(filter.verticalId!)
+      );
+    }
+    if (filter.category) {
+      scoped = scoped.filter((p) => p.category === filter.category);
+    }
     if (filter.departmentId) scoped = scoped.filter((p) => p.departmentId === filter.departmentId);
     if (filter.themeId) scoped = scoped.filter((p) => p.themeId === filter.themeId);
     if (filter.academicYear) scoped = scoped.filter((p) => p.academicYear === filter.academicYear);
@@ -244,24 +400,72 @@ export class ProjectService {
   async updateProject(params: {
     actor: SessionActor;
     projectId: string;
-    patch: Partial<Pick<Project, 'title' | 'abstract' | 'domain' | 'themeId' | 'sdgTags' | 'techTags' | 'status'>>;
+    patch: Partial<
+      Pick<
+        Project,
+        | 'title'
+        | 'abstract'
+        | 'domain'
+        | 'themeId'
+        | 'sdgTags'
+        | 'techTags'
+        | 'status'
+        | 'coProgrammeIds'
+        | 'category'
+        | 'categoryMetadata'
+        | 'primaryVertical'
+        | 'secondaryVerticals'
+        | 'verticalMetadata'
+        | 'term'
+      >
+    >;
     idempotencyKey?: string;
   }): Promise<Project> {
     const project = await this.repos.projects.getById(params.projectId);
     if (!project || project.deletedAt) throw new AppError('NOT_FOUND', 'Project not found.');
-    const decision = allow(params.actor, 'project.record.write', {
-      instituteId: project.instituteId,
-      departmentId: project.departmentId,
-      themeId: project.themeId,
-      projectId: project.id,
-      archived: project.archived,
-      resourceType: 'PROJECT',
-    });
+    const decision = allow(params.actor, 'project.record.write', projectToPolicyResource(project));
     if (!decision.allowed) throw new AppError('NOT_FOUND', 'Project not found.');
 
-    // Mentors can comment only; Innovation Heads can edit metadata only (not status/abstract ownership).
+    // Mentors can comment only; scoped heads of co-programmes are blocked by policy (primary only).
     if (decision.level === 'OWN_COMMENT') {
       throw new AppError('FORBIDDEN', 'Mentors may comment on projects but cannot edit project records.');
+    }
+
+    // Category lock: changing category once ANY file OR ANY IPR request exists is blocked!
+    if (params.patch.category && params.patch.category !== project.category) {
+      const files = (await this.repos.files.list()).filter((f) => f.projectId === project.id);
+      const iprRequests = await this.repos.iprRequests.listByProject(project.id);
+      if (files.length > 0 || iprRequests.length > 0) {
+        throw new AppError(
+          'CONFLICT',
+          `Cannot change project category from ${project.category} to ${params.patch.category} because this project already has ${files.length} file(s) and ${iprRequests.length} IPR request(s).`,
+          { fileCount: files.length, iprRequestCount: iprRequests.length }
+        );
+      }
+    }
+
+    const nextCategory = params.patch.category ?? project.category;
+    const nextCatMeta = params.patch.categoryMetadata ?? project.categoryMetadata;
+    const nextPrimaryVertical = params.patch.primaryVertical ?? project.primaryVertical;
+    const nextVertMeta = params.patch.verticalMetadata ?? project.verticalMetadata;
+
+    if (params.patch.categoryMetadata) {
+      await this.validateMetadataForTarget(
+        project.instituteId,
+        'CATEGORY',
+        nextCategory,
+        nextCatMeta,
+        true
+      );
+    }
+    if (params.patch.verticalMetadata) {
+      await this.validateMetadataForTarget(
+        project.instituteId,
+        'VERTICAL',
+        nextPrimaryVertical,
+        nextVertMeta,
+        true
+      );
     }
 
     const { result } = await this.uow.run({
@@ -270,7 +474,19 @@ export class ProjectService {
       idempotencyKey: params.idempotencyKey,
       execute: async () => {
         const at = nowUtcIso(this.clock);
-        const before = { title: project.title, status: project.status, themeId: project.themeId };
+        const before = {
+          title: project.title,
+          status: project.status,
+          category: project.category,
+          primaryVertical: project.primaryVertical,
+        };
+        const nextCoProgrammes = params.patch.coProgrammeIds
+          ? Array.from(new Set(params.patch.coProgrammeIds.filter((id) => id && id !== project.programmeId)))
+          : project.coProgrammeIds;
+        const nextSecondaryVerticals = params.patch.secondaryVerticals
+          ? Array.from(new Set(params.patch.secondaryVerticals.filter((v) => v && v !== nextPrimaryVertical)))
+          : project.secondaryVerticals;
+
         const updated = await this.repos.projects.update({
           ...project,
           title: params.patch.title !== undefined ? params.patch.title.trim() : project.title,
@@ -280,6 +496,13 @@ export class ProjectService {
           sdgTags: params.patch.sdgTags ?? project.sdgTags,
           techTags: params.patch.techTags ?? project.techTags,
           status: params.patch.status ?? project.status,
+          coProgrammeIds: nextCoProgrammes,
+          category: nextCategory,
+          categoryMetadata: nextCatMeta,
+          primaryVertical: nextPrimaryVertical,
+          secondaryVerticals: nextSecondaryVerticals,
+          verticalMetadata: nextVertMeta,
+          term: params.patch.term ?? project.term,
           lastActivityAt: at,
           stalled: false,
           updatedAt: at,
@@ -291,7 +514,13 @@ export class ProjectService {
             recordType: 'PROJECT',
             recordId: updated.id,
             before,
-            after: { title: updated.title, status: updated.status, departmentId: updated.departmentId },
+            after: {
+              title: updated.title,
+              status: updated.status,
+              programmeId: updated.programmeId,
+              category: updated.category,
+              primaryVertical: updated.primaryVertical,
+            },
           },
         };
       },
@@ -330,6 +559,7 @@ export class ProjectService {
         email,
         name: email.split('@')[0],
         initials: email.slice(0, 2).toUpperCase(),
+        programmeId: project.programmeId,
         departmentId: project.departmentId,
         status: 'INVITED',
         dobBand: '18_PLUS',
@@ -371,6 +601,9 @@ export class ProjectService {
             type: 'EXTERNAL_COLLABORATOR',
             subjectId: member.id,
             projectId: project.id,
+            programmeId: project.programmeId,
+            verticalId: project.primaryVertical,
+            category: project.category,
             departmentId: project.departmentId,
             themeId: project.themeId,
             title: `External collaborator: ${user!.name}`,
@@ -497,13 +730,7 @@ export class ProjectService {
     }
     const project = await this.repos.projects.getById(params.projectId);
     if (!project || project.deletedAt) throw new AppError('NOT_FOUND', 'Project not found.');
-    const decision = allow(params.actor, 'project.record.write', {
-      instituteId: project.instituteId,
-      departmentId: project.departmentId,
-      themeId: project.themeId,
-      projectId: project.id,
-      archived: project.archived,
-    });
+    const decision = allow(params.actor, 'project.record.write', projectToPolicyResource(project));
     if (!decision.allowed) throw new AppError('NOT_FOUND', 'Project not found.');
 
     const detected = await this.gitChecker.checkVisibility(params.gitUrl);
@@ -566,15 +793,7 @@ export class ProjectService {
     const project = await this.repos.projects.getById(params.projectId);
     if (!project || project.deletedAt) throw new AppError('NOT_FOUND', 'Project not found.');
 
-    const decision = allow(params.actor, 'project.visibility.change', {
-      instituteId: project.instituteId,
-      departmentId: project.departmentId,
-      themeId: project.themeId,
-      projectId: project.id,
-      archived: project.archived,
-      ipHold: project.ipHold,
-      resourceType: 'PROJECT',
-    });
+    const decision = allow(params.actor, 'project.visibility.change', projectToPolicyResource(project));
     if (!decision.allowed) throw new AppError('NOT_FOUND', 'Project not found or visibility change denied.');
 
     if (project.ipHold && params.targetVisibility !== 'PRIVATE') {
@@ -583,6 +802,16 @@ export class ProjectService {
         'Pre-disclosure blocked: Project is under IP Hold. The IPR Coordinator must release the hold with an official application/diary number before changing visibility.'
       );
     }
+
+    if (project.ipHoldPublicRepoAlert && params.targetVisibility === 'PUBLIC_SHOWCASE') {
+      throw new AppError(
+        'IP_HOLD_ACTIVE',
+        'Public showcase blocked: A linked Git repository is currently PUBLIC on an IP-held project. Resolve the IP_HOLD_PUBLIC_REPO alert first.'
+      );
+    }
+
+    // Thesis publication disclosure warning (category-specific rule §3).
+    const thesisWarning = await this.computeThesisShowcaseWarning(project);
 
     // Requesting PUBLIC_SHOWCASE queues an approval if not already approved by Convener/Innovation Head.
     if (
@@ -605,25 +834,37 @@ export class ProjectService {
             type: 'SHOWCASE',
             subjectId: project.id,
             projectId: project.id,
+            programmeId: project.programmeId,
+            verticalId: project.primaryVertical,
+            category: project.category,
             departmentId: project.departmentId,
             themeId: project.themeId,
             title: `Public showcase request: ${project.title}`,
             description: `Approval requested to publish an allow-listed snapshot of ${project.code}.`,
+            warning: thesisWarning,
             requestedBy: params.actor.user.id,
             approverRole: 'INNOVATION_HEAD',
             status: 'PENDING',
             comment: null,
             decidedBy: null,
             decidedAt: null,
-            payload: { projectId: project.id, targetVisibility: 'PUBLIC_SHOWCASE' },
+            payload: {
+              projectId: project.id,
+              targetVisibility: 'PUBLIC_SHOWCASE',
+              thesisPublicationWarning: thesisWarning,
+            },
           });
           return {
-            result: { project, approvalQueued: approval },
+            result: { project, approvalQueued: approval, warning: thesisWarning },
             audit: {
               action: 'REQUESTED_PUBLIC_SHOWCASE',
               recordType: 'PROJECT',
               recordId: project.id,
-              after: { approvalId: approval.id, departmentId: project.departmentId },
+              after: {
+                approvalId: approval.id,
+                programmeId: project.programmeId,
+                thesisPublicationWarning: thesisWarning,
+              },
             },
           };
         },
@@ -658,7 +899,7 @@ export class ProjectService {
             recordType: 'PROJECT',
             recordId: updated.id,
             before,
-            after: { visibility: updated.visibility, departmentId: updated.departmentId },
+            after: { visibility: updated.visibility, programmeId: updated.programmeId },
           },
         };
       },
@@ -675,6 +916,15 @@ export class ProjectService {
     return result;
   }
 
+  async computeThesisShowcaseWarning(project: Project): Promise<string | null> {
+    if (project.category !== 'THESIS_WHITE_PAPER') return null;
+    const pubStatus = String(project.categoryMetadata?.publicationStatus ?? 'none');
+    if (pubStatus !== 'none' && pubStatus !== 'submitted') return null;
+    const iprRequests = await this.repos.iprRequests.listByProject(project.id);
+    if (iprRequests.length === 0) return null;
+    return 'WARNING: Thesis/white paper has publicationStatus "' + pubStatus + '" while an IPR request exists. Public showcase may affect publication timing and novelty.';
+  }
+
   // A11: Allow-listed snapshot only; members UNDER_18 omitted unless active guardian consent exists!
   async buildShowcaseSnapshot(actor: SessionActor, project: Project): Promise<ShowcaseSnapshot> {
     const members = (await this.repos.projectMembers.list()).filter(
@@ -682,7 +932,9 @@ export class ProjectService {
     );
     const consents = await this.repos.consents.list();
     const theme = await this.repos.themes.getById(project.themeId);
-    const dept = await this.repos.departments.getById(project.departmentId);
+    const programme = await this.repos.programmes.getById(project.programmeId);
+    const dept = project.departmentId ? await this.repos.departments.getById(project.departmentId) : null;
+    const thesisWarning = await this.computeThesisShowcaseWarning(project);
 
     const teamDisplay: ShowcaseSnapshot['teamDisplay'] = [];
     for (const m of members) {
@@ -749,8 +1001,14 @@ export class ProjectService {
       abstract: project.abstract,
       themeId: project.themeId,
       themeName: theme?.name ?? project.domain,
-      departmentName: dept?.name ?? project.departmentId,
+      programmeId: project.programmeId,
+      programmeName: programme?.name ?? project.programmeId,
+      departmentName: dept?.name,
+      category: project.category,
+      primaryVertical: project.primaryVertical,
+      verticals: [project.primaryVertical, ...(project.secondaryVerticals ?? [])],
       tags: [...project.sdgTags, ...project.techTags],
+      thesisPublicationWarning: thesisWarning,
       approvedImages,
       teamDisplay,
     };
@@ -804,6 +1062,18 @@ export class ProjectService {
       reviewedBy: null,
       reviewedAt: null,
     });
+    if (this.activityService) {
+      await this.activityService.record({
+        instituteId: project.instituteId,
+        projectId: project.id,
+        source: 'PORTAL',
+        type: 'MILESTONE_CREATED',
+        actorUserId: params.actor.user.id,
+        occurredAt: at,
+        meta: { milestoneId: milestone.id },
+        externalEventId: `portal:ms-create:${milestone.id}`,
+      });
+    }
     return milestone;
   }
 
@@ -863,6 +1133,18 @@ export class ProjectService {
         refId: comment.refId,
       });
     }
+    if (this.activityService) {
+      await this.activityService.record({
+        instituteId: project.instituteId,
+        projectId: project.id,
+        source: 'PORTAL',
+        type: 'COMMENT_ADDED',
+        actorUserId: params.actor.user.id,
+        occurredAt: at,
+        meta: { commentId: comment.id, refType: comment.refType },
+        externalEventId: `portal:cmt:${comment.id}`,
+      });
+    }
     return comment;
   }
 
@@ -873,15 +1155,20 @@ export class ProjectService {
     sha256: string;
   }> {
     const project = await this.getProjectById(actor, projectId);
-    const dept = await this.repos.departments.getById(project.departmentId);
+    const programme = await this.repos.programmes.getById(project.programmeId);
     const theme = await this.repos.themes.getById(project.themeId);
     const payload = {
       code: project.code,
       title: project.title,
       abstract: project.abstract,
-      department: dept?.name ?? project.departmentId,
+      programme: programme?.name ?? project.programmeId,
+      coProgrammes: (project.coProgrammeIds ?? []).join('; '),
+      category: project.category,
+      primaryVertical: project.primaryVertical,
+      secondaryVerticals: (project.secondaryVerticals ?? []).join('; '),
       theme: theme?.name ?? project.themeId,
       academicYear: project.academicYear,
+      term: project.term ?? '',
       status: project.status,
       sdgTags: project.sdgTags.join('; '),
       ipHold: project.ipHold,
@@ -898,12 +1185,7 @@ export class ProjectService {
   async archiveProject(actor: SessionActor, projectId: string): Promise<Project> {
     const project = await this.repos.projects.getById(projectId);
     if (!project || project.deletedAt) throw new AppError('NOT_FOUND', 'Project not found.');
-    const canArchive = allow(actor, 'project.record.write', {
-      instituteId: project.instituteId,
-      departmentId: project.departmentId,
-      themeId: project.themeId,
-      projectId: project.id,
-    });
+    const canArchive = allow(actor, 'project.record.write', projectToPolicyResource(project));
     if (!canArchive.allowed) throw new AppError('NOT_FOUND', 'Project not found.');
 
     const { result } = await this.uow.run({
@@ -923,7 +1205,7 @@ export class ProjectService {
             action: 'ARCHIVED_PROJECT',
             recordType: 'PROJECT',
             recordId: updated.id,
-            after: { archived: true, departmentId: updated.departmentId },
+            after: { archived: true, programmeId: updated.programmeId },
           },
         };
       },

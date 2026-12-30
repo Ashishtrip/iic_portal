@@ -195,6 +195,7 @@ export class AuthService {
         .slice(0, 2)
         .map((p) => p[0]?.toUpperCase() ?? '')
         .join(''),
+      programmeId: 'prog-pgdm',
       departmentId: 'dept-iic',
       status: 'INVITED',
       dobBand: '18_PLUS',

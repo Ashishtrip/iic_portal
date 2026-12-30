@@ -14,7 +14,9 @@ export type RouteId =
   | 'showcase'
   | 'governance'
   | 'design-system'
-  | 'settings';
+  | 'settings'
+  | 'monitoring'
+  | 'understanding';
 
 export interface UserProfile {
   id: string;
@@ -129,7 +131,7 @@ export interface Project {
   shortCode: string;
   title: string;
   shortTitle: string;
-  department: 'CSE' | 'ECE' | 'Mech' | 'Biotech' | 'Design' | 'Civil';
+  department: 'BBA' | 'PGDM' | 'MCA' | 'BAECO' | 'BCA';
   track: 'Patent Track' | 'Copyright Track' | 'Indian Patent · Provisional Track';
   stageNumber: 1 | 2 | 3 | 4 | 5;
   stageLabel: 'Idea' | 'Draft 1' | 'Draft 2' | 'Filing-ready' | 'Filed';

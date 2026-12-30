@@ -1,0 +1,13 @@
+{
+  "schemaVersion": "1.2-rel",
+  "synthetic": true,
+  "nodes": [
+    { "id": "jv_main", "kind": "CLASS", "path": "src/main/java/App.java", "name": "App", "summary": "CLI entrypoint for campus attendance tool." },
+    { "id": "jv_svc", "kind": "CLASS", "path": "src/main/java/services/AttendanceService.java", "name": "AttendanceService", "summary": "Records check-in timestamps." },
+    { "id": "jv_repo", "kind": "INTERFACE", "path": "src/main/java/models/AttendanceRepo.java", "name": "AttendanceRepo", "summary": "Repository abstraction for attendance rows." }
+  ],
+  "relationships": [
+    { "from": "jv_main", "to": "jv_svc", "type": "calls" },
+    { "from": "jv_svc", "to": "jv_repo", "type": "implements" }
+  ]
+}

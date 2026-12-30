@@ -1,0 +1,43 @@
+{
+  "toolVersion": "synthetic-fixture-1.0",
+  "schemaVariant": "standard-v1",
+  "synthetic": true,
+  "unknownTopLevelField": "should-be-ignored-tolerantly",
+  "nodes": [
+    { "id": "n_ui_dash", "kind": "FILE", "path": "src/pages/Dashboard.tsx", "name": "Dashboard", "summary": "Main merchant analytics screen with sales overview." },
+    { "id": "n_ui_inv", "kind": "FILE", "path": "src/pages/Invoices.tsx", "name": "Invoices", "summary": "Invoice list and GST summary screen." },
+    { "id": "n_api_sales", "kind": "ENDPOINT", "path": "src/routes/sales.ts", "name": "SalesRoutes", "summary": "REST handlers for sales ingestion and reporting." },
+    { "id": "n_api_inv", "kind": "ENDPOINT", "path": "src/routes/invoices.ts", "name": "InvoiceRoutes", "summary": "REST handlers for invoice generation." },
+    { "id": "n_svc_sales", "kind": "MODULE", "path": "src/services/salesService.ts", "name": "SalesService", "summary": "Aggregates daily sales and computes cashflow trends." },
+    { "id": "n_svc_tax", "kind": "MODULE", "path": "src/services/taxService.ts", "name": "TaxService", "summary": "Computes GST slabs and filing summaries." },
+    { "id": "n_data_db", "kind": "TABLE", "path": "src/db/models.ts", "name": "Models", "summary": "Database schema for invoices, line items, and stores." },
+    { "id": "n_util_fmt", "kind": "FILE", "path": "src/utils/currency.ts", "name": "CurrencyUtils", "summary": "Formats INR currency strings." },
+    { "id": "n_orphan", "kind": "FILE", "path": "src/utils/legacyExport.ts", "name": "LegacyExport", "summary": "Unused CSV export helper." },
+    { "id": "n_mystery", "kind": "CUSTOM_WIDGET", "path": "src/components/SparkCard.tsx", "name": "SparkCard", "summary": "Custom KPI card component.", "extraUnknown": 42 }
+  ],
+  "edges": [
+    { "from": "n_ui_dash", "to": "n_api_sales", "kind": "CALLS" },
+    { "from": "n_ui_inv", "to": "n_api_inv", "kind": "CALLS" },
+    { "from": "n_api_sales", "to": "n_svc_sales", "kind": "IMPORTS" },
+    { "from": "n_api_inv", "to": "n_svc_tax", "kind": "IMPORTS" },
+    { "from": "n_svc_sales", "to": "n_svc_tax", "kind": "CALLS" },
+    { "from": "n_svc_tax", "to": "n_svc_sales", "kind": "CALLS" },
+    { "from": "n_svc_sales", "to": "n_data_db", "kind": "QUERIES" },
+    { "from": "n_svc_tax", "to": "n_data_db", "kind": "QUERIES" },
+    { "from": "n_svc_sales", "to": "n_util_fmt", "kind": "IMPORTS" },
+    { "from": "n_data_db", "to": "n_ui_dash", "kind": "IMPORTS" }
+  ],
+  "tour": [
+    { "order": 1, "title": "Entry UI", "nodeId": "n_ui_dash", "explanation": "Starts from the merchant dashboard UI." },
+    { "order": 2, "title": "Sales API", "nodeId": "n_api_sales", "explanation": "Dispatches HTTP requests to the sales service." },
+    { "order": 3, "title": "Core Cycle", "nodeId": "n_svc_sales", "explanation": "SalesService and TaxService depend on each other." }
+  ],
+  "domain": {
+    "entities": [
+      { "id": "ent_inv", "name": "Invoice", "kind": "BUSINESS_ENTITY", "summary": "Tax invoice issued by a merchant.", "nodeIds": ["n_data_db", "n_api_inv"] }
+    ],
+    "flows": [
+      { "id": "fl_gst", "name": "GST Filing Export", "steps": ["Invoices", "InvoiceRoutes", "TaxService", "Models"], "summary": "Prepares monthly GST summary." }
+    ]
+  }
+}

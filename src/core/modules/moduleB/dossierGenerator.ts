@@ -95,7 +95,7 @@ export async function generateFilingDossier(params: {
 <body>
   <header>
     <h1>${escapeHtml(request.ideaForm.title)}</h1>
-    <p>Code: ${escapeHtml(request.code)} | Track: ${escapeHtml(request.type)} | Applicant: ${escapeHtml(request.applicantType)}</p>
+    <p>Code: ${escapeHtml(request.code)} | Route: ${escapeHtml(request.route ?? request.type)} | Category: ${escapeHtml(request.category ?? '')} | Work Kind: ${escapeHtml(request.workKind ?? '')} | Applicant: ${escapeHtml(request.applicantType)}</p>
     <p>Generated: ${escapeHtml(formatUtcAsIst(generatedAtIso))} | Internal Record Hash: ${escapeHtml(hash)}</p>
     <p><strong>Notice:</strong> ${escapeHtml(LOCALE_EN.disclaimers.legalReviewRequired)}</p>
     <p><strong>Evidence Note:</strong> ${escapeHtml(LOCALE_EN.disclaimers.evidenceOnly)}</p>

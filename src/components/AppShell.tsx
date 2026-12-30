@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   BarChart3,
   Bell,
   CheckCircle2,
@@ -13,6 +14,7 @@ import {
   Lock,
   LogOut,
   Menu,
+  Network,
   Palette,
   Rocket,
   Search,
@@ -36,6 +38,8 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { id: 'home', label: 'Home', icon: Home },
   { id: 'projects', label: 'Projects', icon: FolderOpen, matchRoutes: ['projects', 'workspace'] },
+  { id: 'monitoring', label: 'Monitoring', icon: Activity },
+  { id: 'understanding', label: 'Understanding', icon: Network },
   { id: 'ipr', label: 'IPR', icon: ShieldCheck, matchRoutes: ['ipr', 'editor'] },
   { id: 'approvals', label: 'Approvals', icon: CheckCircle2, matchRoutes: ['approvals', 'review'], showCount: true },
   { id: 'reports', label: 'Reports', icon: BarChart3 },

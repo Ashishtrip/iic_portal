@@ -1,7 +1,7 @@
 // Pure authorization engine used by every service and every list query.
 // allow(user, action, resource) = rolePermits AND scopeCovers AND (non-IPR OR hasGrant) AND resourceStatePermits
 
-import { Grant, ProjectRole, Role, RoleAssignment, SessionActor } from '../types';
+import { Grant, ProjectCategory, ProjectRole, Role, RoleAssignment, SessionActor } from '../types';
 import { isDateWithinRange, toIstCalendarDate } from '../time';
 import {
   AccessLevel,
@@ -9,20 +9,27 @@ import {
   IPR_CONTENT_ACTIONS,
   MFA_REQUIRED_ROLES,
   PERMISSION_MATRIX,
+  UNDERSTANDING_DETAIL_ACTIONS,
 } from './permissions';
 
 export interface PolicyResource {
   instituteId: string;
-  departmentId?: string;
-  themeId?: string;
+  programmeId?: string; // Primary programme of the project/record
+  coProgrammeIds?: string[]; // Cross-programme co-programmes (read-only metadata visibility)
+  verticals?: string[]; // Primary + secondary verticals tagged on the project
+  category?: ProjectCategory; // SOFTWARE | HARDWARE | THESIS_WHITE_PAPER
+  departmentId?: string; // Optional grouping only (no longer a primary scope)
+  themeId?: string; // Plain project tag (no longer a scope type)
   projectId?: string;
-  resourceType?: 'PROJECT' | 'IPR_REQUEST' | 'IPR_DRAFT' | 'AUDIT' | 'REPORT' | 'ADMIN';
+  resourceType?: 'PROJECT' | 'IPR_REQUEST' | 'IPR_DRAFT' | 'UNDERSTANDING_RUN' | 'CONFIG' | 'AUDIT' | 'REPORT' | 'ADMIN';
   resourceId?: string;
   assignedExpertId?: string | null;
   locked?: boolean;
   archived?: boolean;
   isPublicShowcase?: boolean;
   ipHold?: boolean;
+  iprLinked?: boolean;
+  shareCheckInSummaryWithHeads?: boolean;
 }
 
 export interface PolicyDecision {
@@ -78,11 +85,14 @@ export function getEffectiveRolesForResource(
   return roles;
 }
 
-// Pure scope coverage check over instituteId, departmentId, themeId, projectId.
+// Pure scope coverage check over instituteId, programmeId (+ coProgrammeIds for read),
+// verticals, category, and projectId. Supports combining at most ONE programmeId and
+// ONE verticalId on a single RoleAssignment.
 export function scopeCovers(
   assignment: RoleAssignment,
   resource: PolicyResource,
-  asOf: string | Date = new Date()
+  asOf: string | Date = new Date(),
+  options?: { requirePrimaryProgramme?: boolean }
 ): boolean {
   const todayIst = toIstCalendarDate(asOf);
   if (!isDateWithinRange(todayIst, assignment.startsOn, assignment.endsOn)) {
@@ -91,13 +101,45 @@ export function scopeCovers(
   if (assignment.instituteId !== resource.instituteId) {
     return false;
   }
+
+  const requirePrimary = options?.requirePrimaryProgramme ?? false;
+  const programmeMatches = (targetProgrammeId: string): boolean => {
+    if (!resource.programmeId) return false;
+    if (resource.programmeId === targetProgrammeId) return true;
+    if (!requirePrimary && (resource.coProgrammeIds ?? []).includes(targetProgrammeId)) {
+      return true;
+    }
+    return false;
+  };
+
+  const verticalMatches = (targetVertical: string): boolean => {
+    return Boolean(resource.verticals && resource.verticals.includes(targetVertical));
+  };
+
+  const categoryMatches = (targetCategory: ProjectCategory): boolean => {
+    return Boolean(resource.category && resource.category === targetCategory);
+  };
+
+  // Optional combined filters attached to a single RoleAssignment (e.g. Startup lead for PGDM).
+  if (assignment.programmeId && assignment.scopeType !== 'PROGRAMME') {
+    if (!programmeMatches(assignment.programmeId)) return false;
+  }
+  if (assignment.verticalId && assignment.scopeType !== 'VERTICAL') {
+    if (!verticalMatches(assignment.verticalId)) return false;
+  }
+  if (assignment.category && assignment.scopeType !== 'CATEGORY') {
+    if (!categoryMatches(assignment.category)) return false;
+  }
+
   switch (assignment.scopeType) {
     case 'INSTITUTE':
       return true;
-    case 'DEPARTMENT':
-      return Boolean(resource.departmentId && assignment.scopeId === resource.departmentId);
-    case 'THEME':
-      return Boolean(resource.themeId && assignment.scopeId === resource.themeId);
+    case 'PROGRAMME':
+      return programmeMatches(assignment.scopeId);
+    case 'VERTICAL':
+      return verticalMatches(assignment.scopeId);
+    case 'CATEGORY':
+      return categoryMatches(assignment.scopeId as ProjectCategory);
     case 'PROJECT':
       return Boolean(resource.projectId && assignment.scopeId === resource.projectId);
     default:
@@ -121,12 +163,16 @@ export function hasGrant(
       (action === 'ipr.draft.read' &&
         (g.permission === 'ipr.draft.write' ||
           g.permission === 'ipr.review' ||
-          g.permission === 'attorney.view'));
+          g.permission === 'attorney.view')) ||
+      (action === 'understanding.detail.view' &&
+        (g.permission === 'understanding.read_detail' || g.permission === 'understanding.export')) ||
+      (action === 'understanding.export' && g.permission === 'understanding.export');
     if (!permissionMatches) continue;
 
     if (
       (g.resourceType === 'IPR_REQUEST' && (g.resourceId === resource.resourceId || g.resourceId === resource.projectId)) ||
       (g.resourceType === 'IPR_DRAFT' && g.resourceId === resource.resourceId) ||
+      (g.resourceType === 'UNDERSTANDING_RUN' && (g.resourceId === resource.resourceId || g.resourceId === resource.projectId)) ||
       (g.resourceType === 'PROJECT' && g.resourceId === resource.projectId)
     ) {
       return g;
@@ -183,8 +229,8 @@ export function allow(
     return { allowed: false, reason: 'Archived projects are read-only.', level: 'NONE' };
   }
 
-  // Check explicit grant FIRST for IPR draft content (supports break-glass & external attorney).
-  const explicitGrant = IPR_CONTENT_ACTIONS.has(action)
+  const isProtectedContent = IPR_CONTENT_ACTIONS.has(action) || UNDERSTANDING_DETAIL_ACTIONS.has(action);
+  const explicitGrant = isProtectedContent
     ? hasGrant(actor, resource, action, asOfIso)
     : null;
 
@@ -196,16 +242,44 @@ export function allow(
     const level = rolePermits(entry.role, action);
     if (level === 'NONE') continue;
 
-    // Project VIEWER cannot edit records or upload files.
+    // Project VIEWER cannot edit records, upload files, link git repos, or trigger understanding runs.
     if (
       entry.fromProject === 'VIEWER' &&
-      (action === 'project.record.write' || action === 'project.file.upload' || action === 'ipr.draft.write')
+      (action === 'project.record.write' ||
+        action === 'project.file.upload' ||
+        action === 'ipr.draft.write' ||
+        action === 'git.link.manage' ||
+        action === 'understanding.run.manage')
     ) {
       continue;
     }
 
-    // Check scope coverage for institute role assignments.
-    if (entry.assignment && !scopeCovers(entry.assignment, resource, asOf)) {
+    // OWN* levels from non-project roles only apply if actor belongs to the project.
+    if (
+      (level === 'OWN' ||
+        level === 'OWN_EDIT' ||
+        level === 'OWN_COMMENT' ||
+        level === 'OWN_UP_TO_INSTITUTE' ||
+        level === 'OWN_CO_INVENTOR' ||
+        level === 'OWN_LINK_ONLY') &&
+      !entry.fromProject
+    ) {
+      continue;
+    }
+
+    // Checkin summary gating for heads/vertical leads.
+    if (level === 'IF_OWNER_SHARED' && !resource.shareCheckInSummaryWithHeads) {
+      continue;
+    }
+
+    // IPR-linked monitoring/understanding gating.
+    if ((level === 'IPR_LINKED' || level === 'IPR_LINKED_AGGREGATES') && !resource.iprLinked) {
+      continue;
+    }
+
+    // Cross-programme rule: edits by scoped heads stay with the head of the PRIMARY programme.
+    const requirePrimaryProgramme = action === 'project.record.write';
+    if (entry.assignment && !scopeCovers(entry.assignment, resource, asOf, { requirePrimaryProgramme })) {
       continue;
     }
 
@@ -214,8 +288,7 @@ export function allow(
       if (!resource.assignedExpertId || resource.assignedExpertId !== actor.user.id) {
         continue;
       }
-      // For IPR draft content, even assigned experts must hold an active explicit grant.
-      if (IPR_CONTENT_ACTIONS.has(action) && !explicitGrant) {
+      if (isProtectedContent && !explicitGrant) {
         continue;
       }
     }
@@ -229,20 +302,28 @@ export function allow(
       }
     }
 
+    // Understanding detail/export requires project team, IPR_COORDINATOR on IPR-linked project, or explicit grant.
+    if (UNDERSTANDING_DETAIL_ACTIONS.has(action)) {
+      const isProjectTeam = Boolean(entry.fromProject);
+      const isIprLinkedCoord = entry.role === 'IPR_COORDINATOR' && level === 'IPR_LINKED' && Boolean(resource.iprLinked);
+      if (!isProjectTeam && !isIprLinkedCoord && !explicitGrant) {
+        continue;
+      }
+    }
+
     matched = true;
     bestLevel = level;
-    // Prefer strongest level if multiple roles apply.
-    if (level === 'ALL' || level === 'ALL_IPR') {
+    if (level === 'ALL' || level === 'ALL_IPR' || level === 'OWN') {
       break;
     }
   }
 
-  if (!matched && explicitGrant && IPR_CONTENT_ACTIONS.has(action)) {
+  if (!matched && explicitGrant && isProtectedContent) {
     return {
       allowed: true,
       reason: explicitGrant.isBreakGlass
         ? 'Allowed via audited SUPER_ADMIN break-glass grant.'
-        : 'Allowed via explicit time-bounded IPR grant.',
+        : 'Allowed via explicit time-bounded content grant.',
       level: 'ASSIGNED',
       usedGrantId: explicitGrant.id,
     };
@@ -251,8 +332,8 @@ export function allow(
   if (!matched) {
     return {
       allowed: false,
-      reason: IPR_CONTENT_ACTIONS.has(action)
-        ? 'Explicit IPR content grant or project ownership required.'
+      reason: isProtectedContent
+        ? 'Explicit content grant or project ownership required.'
         : 'Role and scope do not permit this action.',
       level: 'NONE',
     };
@@ -279,7 +360,10 @@ export function filterByScope<T>(
 // Compute a deterministic cache key per caller scope set (never shared across scopes).
 export function computeScopeCacheKey(actor: SessionActor, asOf: string | Date = new Date()): string {
   const active = resolveActiveAssignments(actor.roleAssignments, asOf)
-    .map((a) => `${a.role}:${a.scopeType}:${a.scopeId}`)
+    .map(
+      (a) =>
+        `${a.role}:${a.scopeType}:${a.scopeId}:p=${a.programmeId ?? ''}:v=${a.verticalId ?? ''}:c=${a.category ?? ''}`
+    )
     .sort();
   const projectKeys = Object.entries(actor.projectRoles)
     .map(([pid, role]) => `P:${pid}:${role}`)

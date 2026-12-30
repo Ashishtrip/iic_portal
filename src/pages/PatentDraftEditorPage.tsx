@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -18,6 +18,7 @@ import {
   List,
   Lock,
   Redo2,
+  RefreshCw,
   Save,
   Send,
   ThumbsDown,
@@ -25,81 +26,197 @@ import {
   Undo2,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { apiClient } from '../services/apiClient';
 import {
   countReferenceNumerals,
   countWords,
   detectPromotionalTerms,
 } from '../utils/crypto';
+import {
+  LiveIprRequest,
+  extractErrorMessage,
+  humanizeCode,
+} from '../utils/portalDisplay';
+
+interface TemplateSection {
+  key: string;
+  label: string;
+  type: string;
+  required?: boolean;
+  maxWords?: number;
+  helpText?: string;
+  goodExample?: string;
+  badExample?: string;
+  sourceRef?: string;
+  validators?: string[];
+}
+
+interface LiveDraft {
+  id: string;
+  requestId: string;
+  draftNo: 1 | 2;
+  status?: string;
+  optimisticVersion: number;
+  contentJson: Record<string, unknown>;
+  figures?: unknown[];
+  contentHash?: string | null;
+}
+
+interface DraftResponse {
+  draft: LiveDraft;
+  template: {
+    id: string;
+    version?: number;
+    name?: string;
+    sections: TemplateSection[];
+  } | null;
+}
+
+interface ValidationIssue {
+  validator: string;
+  sectionKey?: string;
+  severity: 'BLOCKING' | 'ADVISORY' | string;
+  message: string;
+}
+
+interface ValidationResult {
+  passed: boolean;
+  blockingCount: number;
+  advisoryCount: number;
+  issues: ValidationIssue[];
+  checkedAt?: string;
+}
 
 export const PatentDraftEditorPage: React.FC = () => {
   const {
-    activeProject,
+    activeProjectId,
+    setActiveProjectId,
+    apiReady,
+    apiActor,
     navigate,
     toggleDarkMode,
     currentUser,
-    updateDraftSection,
-    saveDraftSnapshot,
-    submitDraftForReview,
     pushToast,
-    lastSavedAt,
   } = useApp();
 
-  const sections = activeProject.draftSections;
-  const [activeSectionId, setActiveSectionId] = useState<string>('abstract');
+  const [requests, setRequests] = useState<LiveIprRequest[]>([]);
+  const [selectedIprId, setSelectedIprId] = useState<string>('');
+  const [draftNo, setDraftNo] = useState<1 | 2>(1);
+  const [draft, setDraft] = useState<LiveDraft | null>(null);
+  const [sections, setSections] = useState<TemplateSection[]>([]);
+  const [contentMap, setContentMap] = useState<Record<string, string>>({});
+  const [activeSectionKey, setActiveSectionKey] = useState<string>('');
+  const [validation, setValidation] = useState<ValidationResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [savedLabel, setSavedLabel] = useState<string>('Synced with server');
   const [undoStack, setUndoStack] = useState<string[]>([]);
   const [redoStack, setRedoStack] = useState<string[]>([]);
-  const [secondsAgo, setSecondsAgo] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  const activeSection = useMemo(
-    () => sections.find((s) => s.id === activeSectionId) || sections[0],
-    [sections, activeSectionId]
-  );
+  const loadRequests = useCallback(async () => {
+    if (!apiReady) return;
+    try {
+      const res = await apiClient.listIprRequests<{ items: LiveIprRequest[] }>();
+      const items = Array.isArray(res.items) ? res.items : [];
+      setRequests(items);
+      setSelectedIprId((prev) => {
+        if (prev && items.some((r) => r.id === prev)) return prev;
+        const exact = items.find((r) => r.id === activeProjectId);
+        if (exact) return exact.id;
+        const byProject = items.find((r) => r.projectId === activeProjectId);
+        if (byProject) return byProject.id;
+        return items[0]?.id || '';
+      });
+    } catch (err) {
+      setError(extractErrorMessage(err, 'Could not load IPR requests.'));
+    }
+  }, [apiReady, activeProjectId]);
+
+  const loadDraft = useCallback(async (iprId: string, num: 1 | 2) => {
+    if (!apiReady || !iprId) return;
+    setLoading(true);
+    setError(null);
+    setValidation(null);
+    setDirty(false);
+    try {
+      const res = await apiClient.getIprDraft<DraftResponse>(iprId, num);
+      setDraft(res.draft);
+      const tplSections = res.template?.sections ?? [];
+      setSections(tplSections);
+      const raw = res.draft.contentJson ?? {};
+      const normalized: Record<string, string> = {};
+      for (const s of tplSections) {
+        const val = raw[s.key];
+        normalized[s.key] = typeof val === 'string' ? val : val ? JSON.stringify(val) : '';
+      }
+      Object.entries(raw).forEach(([k, v]) => {
+        if (!(k in normalized)) normalized[k] = typeof v === 'string' ? v : v ? JSON.stringify(v) : '';
+      });
+      setContentMap(normalized);
+      setActiveSectionKey((prev) =>
+        prev && tplSections.some((s) => s.key === prev) ? prev : tplSections[0]?.key || ''
+      );
+      setUndoStack([]);
+      setRedoStack([]);
+      setSavedLabel(`v${res.draft.optimisticVersion} loaded`);
+    } catch (err) {
+      setDraft(null);
+      setSections([]);
+      setError(extractErrorMessage(err, 'Draft not accessible for this role or request.'));
+    } finally {
+      setLoading(false);
+    }
+  }, [apiReady]);
 
   useEffect(() => {
-    const id = window.setInterval(() => {
-      setSecondsAgo(Math.max(1, Math.floor((Date.now() - lastSavedAt) / 1000)));
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [lastSavedAt]);
+    if (apiReady) void loadRequests();
+  }, [apiReady, apiActor?.user.id, loadRequests]);
 
-  const wordCount = countWords(activeSection.content);
-  const overWordLimit = wordCount > activeSection.wordLimit;
-  const refNumeralCount = countReferenceNumerals(activeSection.content);
-  const promoTerms = detectPromotionalTerms(activeSection.content);
-  const blockingCount = (overWordLimit ? 1 : 0) + (promoTerms.length > 0 ? 1 : 0);
+  useEffect(() => {
+    if (apiReady && selectedIprId) void loadDraft(selectedIprId, draftNo);
+  }, [apiReady, selectedIprId, draftNo, loadDraft]);
 
-  const completedSectionsCount = sections.filter((s) => {
-    if (s.isFigCount) return (s.figCount || 0) >= (s.figTarget || 3);
-    return countWords(s.content) > 0;
-  }).length;
-  const readinessPct = Math.round((completedSectionsCount / sections.length) * 100);
+  const currentRequest = requests.find((r) => r.id === selectedIprId) || null;
+  const activeSection = useMemo(
+    () => sections.find((s) => s.key === activeSectionKey) || sections[0] || null,
+    [sections, activeSectionKey]
+  );
 
-  const handleSelectSection = (id: string) => {
-    setActiveSectionId(id);
-    setUndoStack([]);
+  const activeText = activeSection ? contentMap[activeSection.key] || '' : '';
+  const wordLimit = activeSection?.maxWords || 500;
+  const wordCount = countWords(activeText);
+  const overWordLimit = Boolean(activeSection?.maxWords && wordCount > activeSection.maxWords);
+  const refNumeralCount = countReferenceNumerals(activeText);
+  const promoTerms = detectPromotionalTerms(activeText);
+  const localBlocking = (overWordLimit ? 1 : 0) + (promoTerms.length > 0 ? 1 : 0);
+
+  const completedSectionsCount = sections.filter((s) => countWords(contentMap[s.key] || '') > 0).length;
+  const readinessPct = sections.length > 0 ? Math.round((completedSectionsCount / sections.length) * 100) : 0;
+
+  const applyChange = (nextVal: string) => {
+    if (!activeSection) return;
+    setUndoStack((prev) => [...prev.slice(-20), activeText]);
     setRedoStack([]);
-  };
-
-  const applyContentChange = (nextVal: string) => {
-    setUndoStack((prev) => [...prev.slice(-20), activeSection.content]);
-    setRedoStack([]);
-    updateDraftSection(activeProject.id, activeSection.id, nextVal);
+    setContentMap((prev) => ({ ...prev, [activeSection.key]: nextVal }));
+    setDirty(true);
+    setSavedLabel('Unsaved changes');
   };
 
   const handleInsertText = (insertion: string, wrap = false) => {
     const el = textareaRef.current;
     if (!el) {
-      applyContentChange(`${activeSection.content}${insertion}`);
+      applyChange(`${activeText}${insertion}`);
       return;
     }
     const start = el.selectionStart;
     const end = el.selectionEnd;
-    const selected = activeSection.content.slice(start, end);
+    const selected = activeText.slice(start, end);
     const replacement = wrap ? `${insertion}${selected || 'term'}${insertion}` : insertion;
-    const next =
-      activeSection.content.slice(0, start) + replacement + activeSection.content.slice(end);
-    applyContentChange(next);
+    const next = activeText.slice(0, start) + replacement + activeText.slice(end);
+    applyChange(next);
     window.setTimeout(() => {
       el.focus();
       const pos = start + replacement.length;
@@ -107,503 +224,437 @@ export const PatentDraftEditorPage: React.FC = () => {
     }, 0);
   };
 
-  const handleUndo = () => {
-    if (undoStack.length === 0) return;
-    const prevVal = undoStack[undoStack.length - 1];
-    setRedoStack((r) => [...r, activeSection.content]);
-    setUndoStack((u) => u.slice(0, -1));
-    updateDraftSection(activeProject.id, activeSection.id, prevVal);
-  };
-
-  const handleRedo = () => {
-    if (redoStack.length === 0) return;
-    const nextVal = redoStack[redoStack.length - 1];
-    setUndoStack((u) => [...u, activeSection.content]);
-    setRedoStack((r) => r.slice(0, -1));
-    updateDraftSection(activeProject.id, activeSection.id, nextVal);
-  };
-
-  const handleRunChecks = () => {
-    if (blockingCount === 0) {
-      pushToast('All blocking checks passed', `${wordCount}/${activeSection.wordLimit} words · ${refNumeralCount} ref. numerals`, 'success');
-    } else {
-      pushToast(
-        `${blockingCount} blocking issue${blockingCount > 1 ? 's' : ''} found`,
-        promoTerms.length > 0
-          ? `Remove promotional term: "${promoTerms[0]}"`
-          : `Trim section under ${activeSection.wordLimit} words`,
-        'error'
-      );
+  const handleSave = async (): Promise<LiveDraft | null> => {
+    if (!draft || !selectedIprId) return null;
+    setSaving(true);
+    setError(null);
+    try {
+      const updated = await apiClient.saveIprDraft<LiveDraft>(selectedIprId, draft.id, {
+        contentJson: { ...draft.contentJson, ...contentMap },
+        figures: draft.figures,
+        expectedOptimisticVersion: draft.optimisticVersion,
+      });
+      setDraft(updated);
+      setDirty(false);
+      setSavedLabel(`Saved v${updated.optimisticVersion}`);
+      pushToast('Draft saved', `Version ${updated.optimisticVersion} persisted`, 'success');
+      return updated;
+    } catch (err) {
+      setError(extractErrorMessage(err, 'Save failed — reload to resolve version conflicts.'));
+      return null;
+    } finally {
+      setSaving(false);
     }
   };
 
-  const handleSubmitForReview = async () => {
-    if (blockingCount > 0) {
+  const handleRunChecks = async (): Promise<ValidationResult | null> => {
+    if (!selectedIprId || !draft) return null;
+    setError(null);
+    const currentDraft = dirty ? await handleSave() : draft;
+    if (!currentDraft) return null;
+    try {
+      const res = await apiClient.validateIprDraft<ValidationResult>(selectedIprId, currentDraft.id);
+      setValidation(res);
       pushToast(
-        'Cannot submit yet',
-        promoTerms.length > 0
-          ? `Replace "${promoTerms[0]}" with measurable technical language first.`
-          : `Reduce ${activeSection.title} below ${activeSection.wordLimit} words.`,
-        'error'
+        res.passed ? 'Validation passed' : `${res.blockingCount} blocking issue(s)`,
+        `${res.advisoryCount} advisory note(s)`,
+        res.passed ? 'success' : 'error'
       );
-      return;
+      return res;
+    } catch (err) {
+      setError(extractErrorMessage(err, 'Validation check failed.'));
+      return null;
     }
-    await submitDraftForReview(activeProject.id, 'Draft 2');
-    navigate('review', activeProject.id);
   };
 
-  const handleQuickReplacePromo = () => {
-    if (promoTerms.length === 0) return;
-    const next = activeSection.content.replace(
-      /\baffordable\b/gi,
-      'low-power, reduced-part-count'
-    );
-    applyContentChange(next);
-    pushToast('Promotional term replaced', 'Updated to measurable technical wording', 'success');
+  const handleSubmit = async () => {
+    if (!selectedIprId || !draft) return;
+    const saved = dirty ? await handleSave() : draft;
+    if (!saved) return;
+    const val = await handleRunChecks();
+    if (!val || !val.passed) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const transition = draftNo === 1 ? 'SUBMIT_DRAFT1' : 'SUBMIT_DRAFT2';
+      await apiClient.transitionIpr(selectedIprId, transition, {});
+      pushToast('Submitted for review', `Draft ${draftNo} transitioned`, 'success');
+      navigate('review', selectedIprId);
+    } catch (err) {
+      setError(extractErrorMessage(err, 'Could not submit draft for review.'));
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
     <div className="min-h-screen flex flex-col bg-paper dark:bg-dark-background text-ink dark:text-dark-on-background">
-      {/* Sticky Top Studio Header */}
-      <header className="sticky top-0 z-20 bg-white dark:bg-dark-surface border-b border-mist dark:border-dark-outline-variant px-4 lg:px-6 h-16 flex items-center justify-between gap-4">
+      {/* Sticky Top Header */}
+      <header className="sticky top-0 z-20 bg-white dark:bg-dark-surface border-b border-mist dark:border-dark-outline-variant px-4 lg:px-6 h-16 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
-            onClick={() => navigate('ipr', activeProject.id)}
-            className="inline-flex items-center gap-1.5 min-h-[40px] px-3 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-mist dark:border-dark-outline-variant text-ink dark:text-dark-on-surface font-label text-xs font-semibold hover:bg-light-surface-container shrink-0 whitespace-nowrap"
+            onClick={() => navigate('ipr', selectedIprId || activeProjectId)}
+            className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-mist dark:border-dark-outline-variant font-label text-xs font-semibold shrink-0"
           >
             <ArrowLeft className="w-4 h-4" />
             <span>IPR Request</span>
           </button>
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
             <div className="w-8 h-8 rounded-lg bg-ink dark:bg-electric-violet flex items-center justify-center text-lime dark:text-white shrink-0">
               <FilePenLine className="w-4 h-4" />
             </div>
-            <div className="flex flex-col min-w-0">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="font-headline text-sm sm:text-base font-bold text-ink dark:text-dark-on-surface truncate">
-                  {activeProject.title}
-                </span>
-                <span className="hidden sm:inline font-mono text-xs text-ink-muted dark:text-dark-on-surface-variant shrink-0">
-                  {activeProject.code}
-                </span>
-              </div>
-              <span className="font-body text-xs text-ink-muted dark:text-dark-on-surface-variant truncate">
-                Patent First Draft · Guided Form 2 Specification
-              </span>
+            <div className="min-w-0 hidden sm:block">
+              <p className="font-headline text-sm font-bold truncate">
+                {currentRequest?.ideaForm?.title || currentRequest?.code || 'Draft Studio'}
+              </p>
+              <p className="font-mono text-[11px] text-ink-muted truncate">
+                {currentRequest ? `${currentRequest.code} · ${humanizeCode(currentRequest.stage)}` : 'Live Draft Editor'}
+              </p>
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
-          <span className="hidden md:inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-ink text-lime font-label text-xs font-semibold whitespace-nowrap">
-            <Lock className="w-3.5 h-3.5" />
-            <span>Protected until filing</span>
+        <div className="flex items-center gap-2 shrink-0">
+          {requests.length > 0 && (
+            <select
+              value={selectedIprId}
+              onChange={(e) => {
+                setSelectedIprId(e.target.value);
+                setActiveProjectId(e.target.value);
+              }}
+              aria-label="Switch IPR request"
+              className="hidden md:block min-h-[36px] px-2.5 rounded-xl bg-light-surface-container-low dark:bg-dark-surface-container border border-mist text-xs max-w-[200px]"
+            >
+              {requests.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.code}
+                </option>
+              ))}
+            </select>
+          )}
+          <div className="flex items-center rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-mist p-0.5 text-xs font-label font-semibold">
+            {([1, 2] as const).map((n) => (
+              <button
+                key={n}
+                type="button"
+                onClick={() => setDraftNo(n)}
+                className={`px-3 py-1 rounded-full ${draftNo === n ? 'bg-electric-violet text-white' : 'text-ink-muted'}`}
+              >
+                Draft {n}
+              </button>
+            ))}
+          </div>
+          <span className="hidden lg:inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-ink text-lime font-label text-[11px] font-semibold">
+            <Lock className="w-3 h-3" />
+            <span>IP Hold</span>
           </span>
           <button
             type="button"
             onClick={toggleDarkMode}
             aria-label="Toggle dark mode"
-            className="inline-flex items-center justify-center w-10 h-10 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-mist dark:border-dark-outline-variant text-ink dark:text-dark-on-surface"
+            className="inline-flex items-center justify-center w-9 h-9 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-mist"
           >
             <Contrast className="w-4 h-4" />
           </button>
-          <div className="hidden sm:inline-flex items-center gap-2 min-h-[40px] pl-1.5 pr-3 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-mist dark:border-dark-outline-variant">
-            <span
-              className={`w-7 h-7 rounded-full ${currentUser.avatarBgClass} ${currentUser.avatarTextClass} font-label text-xs font-bold flex items-center justify-center`}
-            >
-              {currentUser.initials}
-            </span>
-            <span className="font-label text-xs font-semibold text-ink dark:text-dark-on-surface whitespace-nowrap">
-              {currentUser.name}
-            </span>
-          </div>
+          <span className="hidden sm:inline-flex items-center justify-center w-8 h-8 rounded-full bg-electric-violet text-white font-label text-xs font-bold">
+            {currentUser.initials}
+          </span>
         </div>
       </header>
 
-      {/* 3-Column Split-Screen Workspace */}
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
-        {/* LEFT PANEL: Section List */}
-        <aside
-          aria-label="Patent specification sections"
-          className="lg:col-span-3 bg-white dark:bg-dark-surface border-b lg:border-b-0 lg:border-r border-mist dark:border-dark-outline-variant p-4 flex flex-col gap-4"
-        >
-          <div className="flex items-center justify-between px-2">
-            <h2 className="font-headline text-base font-bold text-ink dark:text-dark-on-surface">
-              Draft 1 Sections
-            </h2>
-            <span className="font-mono text-xs text-ink-muted dark:text-dark-on-surface-variant tabular-nums">
-              {completedSectionsCount} / {sections.length} done
-            </span>
-          </div>
+      {error && (
+        <div role="alert" className="mx-4 lg:mx-6 mt-4 p-3.5 rounded-2xl bg-rose-tint border border-rose text-on-rose text-sm flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => selectedIprId && void loadDraft(selectedIprId, draftNo)}
+            className="inline-flex items-center gap-1 text-xs font-label font-semibold underline shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Reload
+          </button>
+        </div>
+      )}
 
-          <nav className="flex flex-col gap-1" aria-label="Specification sections">
-            {sections.map((s) => {
-              const isSelected = s.id === activeSection.id;
-              const wc = countWords(s.content);
-              const done = s.isFigCount ? (s.figCount || 0) >= (s.figTarget || 3) : wc > 0;
-              return (
-                <button
-                  key={s.id}
-                  type="button"
-                  aria-current={isSelected ? 'step' : undefined}
-                  onClick={() => handleSelectSection(s.id)}
-                  className={`w-full text-left flex items-center justify-between gap-2 min-h-[44px] px-3 py-2 rounded-xl transition-colors ${
-                    isSelected
-                      ? 'bg-electric-violet-tint dark:bg-dark-primary-container border border-electric-violet/30 dark:border-dark-primary'
-                      : 'hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container border border-transparent'
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5 min-w-0">
-                    {isSelected ? (
-                      <Edit3 className="w-4 h-4 text-spark-coral shrink-0" />
-                    ) : done ? (
-                      <CheckCircle2 className="w-4 h-4 text-mint shrink-0" />
-                    ) : (
-                      <Circle className="w-4 h-4 text-ink-muted dark:text-dark-on-surface-variant shrink-0" />
-                    )}
-                    <span className="flex flex-col min-w-0">
-                      <span
-                        className={`font-label text-sm font-semibold truncate ${
-                          isSelected
-                            ? 'text-light-on-primary-container dark:text-dark-on-primary-container'
-                            : done
-                            ? 'text-ink dark:text-dark-on-surface'
-                            : 'text-ink-muted dark:text-dark-on-surface-variant'
-                        }`}
-                      >
-                        {s.title}
-                      </span>
-                      {isSelected && (
-                        <span className="font-mono text-[11px] text-light-on-primary-container dark:text-dark-on-primary-container tabular-nums">
-                          {wc} / {s.wordLimit} words
-                        </span>
+      {loading && !draft ? (
+        <div className="flex-1 flex items-center justify-center text-sm text-ink-muted p-10">
+          Loading live Draft {draftNo} template...
+        </div>
+      ) : !draft || !activeSection ? (
+        <div className="flex-1 flex items-center justify-center text-sm text-ink-muted p-10">
+          No editable draft available for the selected IPR request.
+        </div>
+      ) : (
+        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0">
+          {/* LEFT: Template Sections */}
+          <aside className="lg:col-span-3 bg-white dark:bg-dark-surface border-b lg:border-b-0 lg:border-r border-mist dark:border-dark-outline-variant p-4 flex flex-col gap-4">
+            <div className="flex items-center justify-between px-2">
+              <h2 className="font-headline text-base font-bold">Draft {draftNo} Sections</h2>
+              <span className="font-mono text-xs text-ink-muted tabular-nums">
+                {completedSectionsCount} / {sections.length}
+              </span>
+            </div>
+
+            <nav className="flex flex-col gap-1">
+              {sections.map((s) => {
+                const isSelected = s.key === activeSection.key;
+                const wc = countWords(contentMap[s.key] || '');
+                const sectionIssues = validation?.issues.filter((i) => i.sectionKey === s.key && i.severity === 'BLOCKING') ?? [];
+                return (
+                  <button
+                    key={s.key}
+                    type="button"
+                    onClick={() => {
+                      setActiveSectionKey(s.key);
+                      setUndoStack([]);
+                      setRedoStack([]);
+                    }}
+                    className={`w-full text-left flex items-center justify-between gap-2 min-h-[42px] px-3 py-2 rounded-xl transition-colors ${
+                      isSelected
+                        ? 'bg-electric-violet-tint dark:bg-dark-primary-container border border-electric-violet/30'
+                        : 'hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container border border-transparent'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      {sectionIssues.length > 0 ? (
+                        <Ban className="w-4 h-4 text-rose shrink-0" />
+                      ) : isSelected ? (
+                        <Edit3 className="w-4 h-4 text-spark-coral shrink-0" />
+                      ) : wc > 0 ? (
+                        <CheckCircle2 className="w-4 h-4 text-mint shrink-0" />
+                      ) : (
+                        <Circle className="w-4 h-4 text-ink-muted shrink-0" />
                       )}
+                      <span className="font-label text-xs font-semibold truncate">{s.label}</span>
                     </span>
-                  </span>
-                  {!isSelected && (
-                    <span className="font-mono text-xs text-ink-muted dark:text-dark-on-surface-variant tabular-nums shrink-0">
-                      {s.isFigCount ? `${s.figCount}/${s.figTarget} figs` : `${wc} / ${s.wordLimit}`}
+                    <span className="font-mono text-[11px] text-ink-muted tabular-nums shrink-0">
+                      {wc}{s.maxWords ? `/${s.maxWords}` : ''}
                     </span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
+                  </button>
+                );
+              })}
+            </nav>
 
-          {/* Readiness Card */}
-          <div className="mt-auto p-4 rounded-2xl bg-light-surface-container-low dark:bg-dark-surface-container border border-mist dark:border-dark-outline-variant flex flex-col gap-2">
-            <div className="flex items-center justify-between">
-              <span className="font-label text-xs font-semibold text-ink dark:text-dark-on-surface">
-                Draft 1 readiness
-              </span>
-              <span className="font-mono text-xs text-ink dark:text-dark-on-surface tabular-nums">
-                {readinessPct}%
-              </span>
-            </div>
-            <div className="w-full h-2 rounded-full bg-mist dark:bg-dark-surface-variant overflow-hidden">
-              <div
-                className="h-full bg-spark-coral rounded-full transition-all"
-                style={{ width: `${readinessPct}%` }}
-              />
-            </div>
-            <p className="font-body text-xs text-ink-muted dark:text-dark-on-surface-variant leading-relaxed">
-              Complete Abstract, Detailed Description &amp; Claims to unlock Mentor Review.
-            </p>
-          </div>
-        </aside>
-
-        {/* CENTRE PANEL: Rich-Text Editor */}
-        <main className="lg:col-span-5 p-6 flex flex-col gap-4 min-w-0">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <span className="font-mono text-xs text-ink-muted dark:text-dark-on-surface-variant">
-                SECTION {activeSection.index}
-              </span>
-              <h1 className="font-display text-3xl font-bold text-ink dark:text-dark-on-surface">
-                {activeSection.title}
-              </h1>
-            </div>
-            <span
-              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full font-mono text-xs tabular-nums ${
-                overWordLimit
-                  ? 'bg-rose-tint text-on-rose'
-                  : 'bg-mint-tint text-on-mint'
-              }`}
-            >
-              {overWordLimit ? (
-                <AlertCircle className="w-3.5 h-3.5" />
-              ) : (
-                <CheckCircle2 className="w-3.5 h-3.5" />
-              )}
-              <span>
-                {wordCount} / {activeSection.wordLimit} words
-              </span>
-            </span>
-          </div>
-
-          <div className="flex-1 bg-white dark:bg-dark-surface border border-mist dark:border-dark-outline-variant rounded-2xl shadow-sm flex flex-col overflow-hidden min-h-[420px]">
-            {/* Formatting Toolbar */}
-            <div
-              role="toolbar"
-              aria-label="Text formatting"
-              className="px-3 py-2 border-b border-mist dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container flex flex-wrap items-center gap-1"
-            >
-              <button
-                type="button"
-                aria-label="Bold"
-                onClick={() => handleInsertText('**', true)}
-                className="w-9 h-9 rounded-lg inline-flex items-center justify-center text-ink dark:text-dark-on-surface hover:bg-white dark:hover:bg-dark-surface-variant"
-              >
-                <Bold className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                aria-label="Italic"
-                onClick={() => handleInsertText('_', true)}
-                className="w-9 h-9 rounded-lg inline-flex items-center justify-center text-ink dark:text-dark-on-surface hover:bg-white dark:hover:bg-dark-surface-variant"
-              >
-                <Italic className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                aria-label="Bulleted list"
-                onClick={() => handleInsertText('\n• ')}
-                className="w-9 h-9 rounded-lg inline-flex items-center justify-center text-ink dark:text-dark-on-surface hover:bg-white dark:hover:bg-dark-surface-variant"
-              >
-                <List className="w-4 h-4" />
-              </button>
-              <span className="w-px h-5 bg-mist dark:bg-dark-outline-variant mx-1" aria-hidden="true" />
-              <button
-                type="button"
-                onClick={() => handleInsertText(` (${10 + (refNumeralCount + 1) * 2})`)}
-                className="h-9 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-electric-violet dark:text-dark-on-primary-container font-label text-xs font-semibold hover:bg-white dark:hover:bg-dark-surface-variant whitespace-nowrap"
-              >
-                <Hash className="w-3.5 h-3.5" />
-                <span>Insert Ref. Numeral</span>
-              </button>
-              <div className="ml-auto flex items-center gap-1">
-                <button
-                  type="button"
-                  aria-label="Undo"
-                  onClick={handleUndo}
-                  disabled={undoStack.length === 0}
-                  className="w-9 h-9 rounded-lg inline-flex items-center justify-center text-ink-muted dark:text-dark-on-surface-variant hover:bg-white dark:hover:bg-dark-surface-variant disabled:opacity-40"
-                >
-                  <Undo2 className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  aria-label="Redo"
-                  onClick={handleRedo}
-                  disabled={redoStack.length === 0}
-                  className="w-9 h-9 rounded-lg inline-flex items-center justify-center text-ink-muted dark:text-dark-on-surface-variant hover:bg-white dark:hover:bg-dark-surface-variant disabled:opacity-40"
-                >
-                  <Redo2 className="w-4 h-4" />
-                </button>
+            <div className="mt-auto p-4 rounded-2xl bg-light-surface-container-low dark:bg-dark-surface-container border border-mist flex flex-col gap-2">
+              <div className="flex items-center justify-between text-xs font-label font-semibold">
+                <span>Draft {draftNo} completion</span>
+                <span className="font-mono tabular-nums">{readinessPct}%</span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-mist overflow-hidden">
+                <div className="h-full bg-spark-coral rounded-full transition-all" style={{ width: `${readinessPct}%` }} />
               </div>
             </div>
+          </aside>
 
-            <div className="p-6 flex-1 flex flex-col gap-4">
-              <label htmlFor="section-editor" className="sr-only">
-                {activeSection.title} text editor
-              </label>
-              <textarea
-                id="section-editor"
-                ref={textareaRef}
-                rows={13}
-                value={activeSection.content}
-                onChange={(e) => applyContentChange(e.target.value)}
-                placeholder={`Write your ${activeSection.title.toLowerCase()} here following the format rule on the right...`}
-                className="w-full flex-1 resize-none border-0 bg-transparent p-0 font-body text-base text-ink dark:text-dark-on-surface placeholder:text-ink-muted/60 focus:ring-0 focus:outline-none leading-relaxed"
-              />
-
-              {/* Live Promotional Term Alert */}
-              {promoTerms.length > 0 && (
-                <div className="rounded-xl bg-rose-tint border border-rose p-3 flex flex-wrap items-center justify-between gap-2 text-on-rose">
-                  <div className="flex items-start gap-2.5 flex-1 min-w-0">
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <p className="font-body text-xs leading-relaxed">
-                      <span className="font-label font-semibold">Promotional term detected:</span>{' '}
-                      Replace <span className="font-mono font-semibold">&ldquo;{promoTerms[0]}&rdquo;</span>{' '}
-                      with measurable technical language (e.g.,{' '}
-                      <span className="font-mono">&ldquo;low-power, reduced-part-count&rdquo;</span>).
-                    </p>
-                  </div>
-                  {promoTerms.includes('affordable') && (
-                    <button
-                      type="button"
-                      onClick={handleQuickReplacePromo}
-                      className="px-3 py-1 rounded-full bg-ink text-lime font-label text-[11px] font-semibold shrink-0 hover:opacity-90"
-                    >
-                      Apply fix
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-        </main>
-
-        {/* RIGHT PANEL: Guidance & Automated Checks */}
-        <aside
-          aria-label="Guidance and automated checks"
-          className="lg:col-span-4 bg-light-surface-container-low dark:bg-dark-surface-container-low border-t lg:border-t-0 lg:border-l border-mist dark:border-dark-outline-variant p-6 flex flex-col gap-4"
-        >
-          {/* Format Rule */}
-          <section className="bg-white dark:bg-dark-surface border border-mist dark:border-dark-outline-variant rounded-2xl p-4 flex flex-col gap-1.5">
-            <div className="flex items-center gap-2 text-electric-violet dark:text-dark-primary">
-              <BookOpen className="w-4 h-4 shrink-0" />
-              <h2 className="font-headline text-sm font-bold text-ink dark:text-dark-on-surface">
-                {activeSection.formatRuleTitle}
-              </h2>
-            </div>
-            <p className="font-body text-sm text-ink-muted dark:text-dark-on-surface-variant leading-relaxed">
-              {activeSection.formatRuleBody}
-            </p>
-          </section>
-
-          {/* Good Example */}
-          <section className="rounded-2xl bg-mint-tint border border-mint p-4 text-on-mint flex flex-col gap-1.5">
-            <div className="flex items-center gap-1.5">
-              <ThumbsUp className="w-4 h-4 shrink-0" />
-              <h3 className="font-label text-sm font-semibold">Good example</h3>
-            </div>
-            <p className="font-body text-xs leading-relaxed">{activeSection.goodExample}</p>
-          </section>
-
-          {/* Bad Example */}
-          <section className="rounded-2xl bg-rose-tint border border-rose p-4 text-on-rose flex flex-col gap-1.5">
-            <div className="flex items-center gap-1.5">
-              <ThumbsDown className="w-4 h-4 shrink-0" />
-              <h3 className="font-label text-sm font-semibold">Bad example</h3>
-            </div>
-            <p className="font-body text-xs leading-relaxed">{activeSection.badExample}</p>
-          </section>
-
-          {/* Automated Checks */}
-          <section className="bg-white dark:bg-dark-surface border border-mist dark:border-dark-outline-variant rounded-2xl p-4 flex flex-col gap-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="font-headline text-sm font-bold text-ink dark:text-dark-on-surface">
-                Automated checks
-              </h2>
-              <span className="font-mono text-xs text-ink-muted dark:text-dark-on-surface-variant tabular-nums">
-                {blockingCount} blocking
+          {/* CENTER: Editor */}
+          <main className="lg:col-span-5 p-6 flex flex-col gap-4 min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="font-mono text-xs text-ink-muted">
+                  {activeSection.required ? 'REQUIRED SECTION' : 'OPTIONAL SECTION'}
+                </span>
+                <h1 className="font-display text-2xl sm:text-3xl font-bold">{activeSection.label}</h1>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full font-mono text-xs tabular-nums ${
+                  overWordLimit ? 'bg-rose-tint text-on-rose' : 'bg-mint-tint text-on-mint'
+                }`}
+              >
+                {overWordLimit ? <AlertCircle className="w-3.5 h-3.5" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                <span>
+                  {wordCount}
+                  {activeSection.maxWords ? ` / ${activeSection.maxWords}` : ''} words
+                </span>
               </span>
             </div>
 
-            <ul className="flex flex-col gap-2.5">
-              <li className="flex items-start justify-between gap-2">
-                <div className="flex items-start gap-2 min-w-0">
-                  {overWordLimit ? (
-                    <Ban className="w-4 h-4 text-rose shrink-0 mt-0.5" />
-                  ) : (
-                    <CheckCircle2 className="w-4 h-4 text-mint shrink-0 mt-0.5" />
-                  )}
-                  <span className="font-body text-xs text-ink dark:text-dark-on-surface">
-                    Word count ≤ {activeSection.wordLimit} words
-                  </span>
-                </div>
-                <span
-                  className={`shrink-0 px-2 py-0.5 rounded-full font-label text-xs font-semibold ${
-                    overWordLimit ? 'bg-rose-tint text-on-rose' : 'bg-mint-tint text-on-mint'
-                  }`}
+            <div className="flex-1 bg-white dark:bg-dark-surface border border-mist dark:border-dark-outline-variant rounded-2xl shadow-sm flex flex-col overflow-hidden min-h-[380px]">
+              <div className="px-3 py-2 border-b border-mist dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container flex flex-wrap items-center gap-1">
+                <button type="button" aria-label="Bold" onClick={() => handleInsertText('**', true)} className="w-9 h-9 rounded-lg inline-flex items-center justify-center hover:bg-white dark:hover:bg-dark-surface-variant">
+                  <Bold className="w-4 h-4" />
+                </button>
+                <button type="button" aria-label="Italic" onClick={() => handleInsertText('_', true)} className="w-9 h-9 rounded-lg inline-flex items-center justify-center hover:bg-white dark:hover:bg-dark-surface-variant">
+                  <Italic className="w-4 h-4" />
+                </button>
+                <button type="button" aria-label="Bullet" onClick={() => handleInsertText('\n• ')} className="w-9 h-9 rounded-lg inline-flex items-center justify-center hover:bg-white dark:hover:bg-dark-surface-variant">
+                  <List className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleInsertText(` (${10 + (refNumeralCount + 1) * 2})`)}
+                  className="h-9 px-2.5 rounded-lg inline-flex items-center gap-1 text-electric-violet font-label text-xs font-semibold hover:bg-white dark:hover:bg-dark-surface-variant"
                 >
-                  {overWordLimit ? 'Blocking' : 'Pass'}
-                </span>
-              </li>
-
-              <li className="flex items-start justify-between gap-2">
-                <div className="flex items-start gap-2 min-w-0">
-                  <CheckCircle2
-                    className={`w-4 h-4 shrink-0 mt-0.5 ${
-                      refNumeralCount > 0 ? 'text-mint' : 'text-amber'
-                    }`}
-                  />
-                  <span className="font-body text-xs text-ink dark:text-dark-on-surface">
-                    Reference numerals in ()
-                  </span>
+                  <Hash className="w-3.5 h-3.5" />
+                  <span>Ref #</span>
+                </button>
+                <div className="ml-auto flex items-center gap-1">
+                  <button
+                    type="button"
+                    aria-label="Undo"
+                    disabled={undoStack.length === 0}
+                    onClick={() => {
+                      const prev = undoStack[undoStack.length - 1];
+                      setRedoStack((r) => [...r, activeText]);
+                      setUndoStack((u) => u.slice(0, -1));
+                      setContentMap((m) => ({ ...m, [activeSection.key]: prev }));
+                      setDirty(true);
+                    }}
+                    className="w-9 h-9 rounded-lg inline-flex items-center justify-center disabled:opacity-40"
+                  >
+                    <Undo2 className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Redo"
+                    disabled={redoStack.length === 0}
+                    onClick={() => {
+                      const next = redoStack[redoStack.length - 1];
+                      setUndoStack((u) => [...u, activeText]);
+                      setRedoStack((r) => r.slice(0, -1));
+                      setContentMap((m) => ({ ...m, [activeSection.key]: next }));
+                      setDirty(true);
+                    }}
+                    className="w-9 h-9 rounded-lg inline-flex items-center justify-center disabled:opacity-40"
+                  >
+                    <Redo2 className="w-4 h-4" />
+                  </button>
                 </div>
-                <span
-                  className={`shrink-0 px-2 py-0.5 rounded-full font-label text-xs font-semibold tabular-nums ${
-                    refNumeralCount > 0 ? 'bg-mint-tint text-on-mint' : 'bg-amber-tint text-on-amber'
-                  }`}
-                >
-                  {refNumeralCount > 0 ? `Pass (${refNumeralCount})` : 'Add refs'}
-                </span>
-              </li>
+              </div>
 
-              <li className="flex items-start justify-between gap-2">
-                <div className="flex items-start gap-2 min-w-0">
-                  {promoTerms.length > 0 ? (
-                    <Ban className="w-4 h-4 text-rose shrink-0 mt-0.5" />
-                  ) : (
-                    <CheckCircle2 className="w-4 h-4 text-mint shrink-0 mt-0.5" />
-                  )}
-                  <span className="font-body text-xs text-ink dark:text-dark-on-surface">
-                    No promotional adjectives
-                  </span>
+              <div className="p-6 flex-1 flex flex-col gap-3">
+                <textarea
+                  ref={textareaRef}
+                  rows={12}
+                  value={activeText}
+                  onChange={(e) => applyChange(e.target.value)}
+                  placeholder={`Write ${activeSection.label.toLowerCase()} following the template guidance...`}
+                  className="w-full flex-1 resize-none border-0 bg-transparent p-0 font-body text-base text-ink dark:text-dark-on-surface focus:ring-0 focus:outline-none leading-relaxed"
+                />
+                {promoTerms.length > 0 && (
+                  <div className="rounded-xl bg-rose-tint border border-rose p-3 text-on-rose text-xs">
+                    Promotional term detected: <strong>&ldquo;{promoTerms[0]}&rdquo;</strong>. Replace with measurable technical language.
+                  </div>
+                )}
+              </div>
+            </div>
+          </main>
+
+          {/* RIGHT: Guidance & Live Server Validation */}
+          <aside className="lg:col-span-4 bg-light-surface-container-low dark:bg-dark-surface-container-low border-t lg:border-t-0 lg:border-l border-mist dark:border-dark-outline-variant p-6 flex flex-col gap-4">
+            <section className="bg-white dark:bg-dark-surface border border-mist rounded-2xl p-4 flex flex-col gap-1.5">
+              <div className="flex items-center gap-2 text-electric-violet">
+                <BookOpen className="w-4 h-4 shrink-0" />
+                <h2 className="font-headline text-sm font-bold text-ink dark:text-dark-on-surface">
+                  Template Guidance
+                </h2>
+              </div>
+              <p className="font-body text-sm text-ink-muted leading-relaxed">
+                {activeSection.helpText || 'Provide concise, verifiable technical detail.'}
+              </p>
+              {activeSection.sourceRef && (
+                <p className="font-mono text-[11px] text-ink-muted pt-1">{activeSection.sourceRef}</p>
+              )}
+            </section>
+
+            {activeSection.goodExample && (
+              <section className="rounded-2xl bg-mint-tint border border-mint p-4 text-on-mint flex flex-col gap-1">
+                <div className="flex items-center gap-1.5 font-label text-xs font-semibold">
+                  <ThumbsUp className="w-3.5 h-3.5" />
+                  <span>Good example</span>
                 </div>
-                <span
-                  className={`shrink-0 px-2 py-0.5 rounded-full font-label text-xs font-semibold ${
-                    promoTerms.length > 0 ? 'bg-rose-tint text-on-rose' : 'bg-mint-tint text-on-mint'
-                  }`}
-                >
-                  {promoTerms.length > 0 ? 'Blocking' : 'Pass'}
-                </span>
-              </li>
+                <p className="font-body text-xs leading-relaxed">{activeSection.goodExample}</p>
+              </section>
+            )}
 
-              <li className="flex items-start justify-between gap-2 pt-2 border-t border-mist dark:border-dark-outline-variant">
-                <div className="flex items-start gap-2 min-w-0">
-                  <Info className="w-4 h-4 text-amber shrink-0 mt-0.5" />
-                  <span className="font-body text-xs text-ink dark:text-dark-on-surface">
-                    {activeSection.advisoryNote}
-                  </span>
+            {activeSection.badExample && (
+              <section className="rounded-2xl bg-rose-tint border border-rose p-4 text-on-rose flex flex-col gap-1">
+                <div className="flex items-center gap-1.5 font-label text-xs font-semibold">
+                  <ThumbsDown className="w-3.5 h-3.5" />
+                  <span>Bad example</span>
                 </div>
-                <span className="shrink-0 px-2 py-0.5 rounded-full bg-amber-tint text-on-amber font-label text-xs font-semibold">
-                  Advisory
-                </span>
-              </li>
-            </ul>
-          </section>
-        </aside>
-      </div>
+                <p className="font-body text-xs leading-relaxed">{activeSection.badExample}</p>
+              </section>
+            )}
 
-      {/* Sticky Bottom Action Bar */}
+            <section className="bg-white dark:bg-dark-surface border border-mist rounded-2xl p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between">
+                <h2 className="font-headline text-sm font-bold">Server Validation</h2>
+                <span className="font-mono text-xs text-ink-muted tabular-nums">
+                  {validation ? `${validation.blockingCount} blocking` : `${localBlocking} local`}
+                </span>
+              </div>
+
+              {!validation ? (
+                <p className="text-xs text-ink-muted">
+                  Click <strong>Run checks</strong> to validate every template rule on the server.
+                </p>
+              ) : validation.issues.length === 0 ? (
+                <div className="flex items-center gap-2 text-xs text-on-mint bg-mint-tint p-3 rounded-xl font-medium">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>All template checks passed.</span>
+                </div>
+              ) : (
+                <ul className="flex flex-col gap-2">
+                  {validation.issues.map((issue, idx) => (
+                    <li
+                      key={`${issue.validator}-${idx}`}
+                      className={`p-2.5 rounded-xl text-xs flex items-start gap-2 ${
+                        issue.severity === 'BLOCKING'
+                          ? 'bg-rose-tint text-on-rose'
+                          : 'bg-amber-tint text-on-amber'
+                      }`}
+                    >
+                      {issue.severity === 'BLOCKING' ? (
+                        <Ban className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      ) : (
+                        <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      )}
+                      <span>{issue.message}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </aside>
+        </div>
+      )}
+
+      {/* Footer Bar */}
       <footer className="sticky bottom-0 z-20 bg-white dark:bg-dark-surface border-t border-mist dark:border-dark-outline-variant px-4 lg:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2 text-ink-muted dark:text-dark-on-surface-variant">
-          <CloudCheck className="w-4 h-4 text-mint" />
-          <span className="font-body text-xs">
-            Saved {secondsAgo}s ago · Private IP Hold
-          </span>
+        <div className="flex items-center gap-2 text-xs text-ink-muted">
+          <CloudCheck className={`w-4 h-4 ${dirty ? 'text-amber' : 'text-mint'}`} />
+          <span className="font-mono">{savedLabel}</span>
+          {wordLimit > 0 && <span className="hidden sm:inline">· Ref numerals: {refNumeralCount}</span>}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => saveDraftSnapshot(activeProject.id)}
-            className="inline-flex items-center justify-center gap-2 min-h-[42px] px-4 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-mist dark:border-dark-outline-variant text-ink dark:text-dark-on-surface font-label text-sm font-semibold hover:bg-light-surface-container"
+            disabled={!draft || saving}
+            onClick={() => void handleSave()}
+            className="inline-flex items-center gap-1.5 min-h-[40px] px-4 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container border border-mist font-label text-xs font-semibold disabled:opacity-50"
           >
             <Save className="w-4 h-4" />
-            <span>Save draft</span>
+            <span>{saving ? 'Saving...' : 'Save draft'}</span>
           </button>
-
           <button
             type="button"
-            onClick={handleRunChecks}
-            className="inline-flex items-center justify-center gap-2 min-h-[42px] px-4 rounded-full bg-white dark:bg-dark-surface border border-electric-violet text-electric-violet dark:text-dark-on-primary-container font-label text-sm font-semibold hover:bg-electric-violet-tint dark:hover:bg-dark-primary-container"
+            disabled={!draft || saving}
+            onClick={() => void handleRunChecks()}
+            className="inline-flex items-center gap-1.5 min-h-[40px] px-4 rounded-full bg-white dark:bg-dark-surface border border-electric-violet text-electric-violet font-label text-xs font-semibold disabled:opacity-50"
           >
             <ClipboardCheck className="w-4 h-4" />
             <span>Run checks</span>
           </button>
-
           <button
             type="button"
-            onClick={handleSubmitForReview}
-            className="inline-flex items-center justify-center gap-2 min-h-[42px] px-5 rounded-full bg-electric-violet text-white font-label text-sm font-semibold hover:-translate-y-0.5 transition-transform focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-electric-violet focus-visible:ring-offset-2"
+            disabled={!draft || saving}
+            onClick={() => void handleSubmit()}
+            className="inline-flex items-center gap-1.5 min-h-[40px] px-5 rounded-full bg-electric-violet text-white font-label text-xs font-semibold disabled:opacity-50"
           >
             <Send className="w-4 h-4" />
-            <span>Submit for review</span>
+            <span>Submit Draft {draftNo}</span>
           </button>
         </div>
       </footer>

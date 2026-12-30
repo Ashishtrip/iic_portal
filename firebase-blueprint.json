@@ -20,6 +20,102 @@
       },
       "required": ["id", "instituteId", "email", "name", "departmentId", "status", "dobBand", "createdAt", "updatedAt"]
     },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Mutable PII lookup table keyed by userId so hash-chained audit_events stay strictly PII-free and immutable during DPDP erasure.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "instituteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 254 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "initials": { "type": "string", "minLength": 1, "maxLength": 8 },
+        "erased": { "type": "boolean" },
+        "erasedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "instituteId", "name", "initials", "erased"]
+    },
+    "Programme": {
+      "title": "Programme",
+      "description": "Configurable academic programme (BBA, BCA, BAECO, MCA, PGDM).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "instituteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "instituteId", "code", "name"]
+    },
+    "Vertical": {
+      "title": "Vertical",
+      "description": "Configurable innovation workflow vertical.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "instituteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "instituteId", "code", "name"]
+    },
+    "MetadataSchema": {
+      "title": "MetadataSchema",
+      "description": "Versioned JSON metadata schema for project categories and verticals.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "instituteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetType": { "type": "string", "enum": ["CATEGORY", "VERTICAL"] },
+        "targetCode": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "version": { "type": "number" }
+      },
+      "required": ["id", "instituteId", "targetType", "targetCode", "version"]
+    },
+    "StudentProfile": {
+      "title": "StudentProfile",
+      "description": "Student programme, batch year, and term enrolment profile.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "programmeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "batchYear": { "type": "number" },
+        "currentTerm": { "type": "number" },
+        "enrolmentNo": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "userId", "programmeId"]
+    },
+    "ExpertProfile": {
+      "title": "ExpertProfile",
+      "description": "IP Expert domain and category review matching profile.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "maxActiveReviews": { "type": "number" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "userId", "active"]
+    },
+    "IprRoutingRule": {
+      "title": "IprRoutingRule",
+      "description": "Config-driven IPR routing decision-support rule.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "instituteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "priority": { "type": "number" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "instituteId", "name", "active"]
+    },
     "AdminMarker": {
       "title": "AdminMarker",
       "description": "Trusted server/admin-provisioned marker document granting admin privileges.",
@@ -77,7 +173,7 @@
         "instituteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "role": { "type": "string", "maxLength": 40 },
-        "scopeType": { "type": "string", "enum": ["INSTITUTE", "DEPARTMENT", "THEME", "PROJECT"] },
+        "scopeType": { "type": "string", "enum": ["INSTITUTE", "PROGRAMME", "VERTICAL", "CATEGORY", "PROJECT"] },
         "scopeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "startsOn": { "type": "string", "maxLength": 10 },
         "endsOn": { "type": "string", "maxLength": 10 }
@@ -379,14 +475,213 @@
       "properties": {
         "status": { "type": "string", "maxLength": 20 }
       }
+    },
+    "ActivityEvent": {
+      "title": "ActivityEvent",
+      "description": "Insert-only unified portal and sanitised GitHub metadata event.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "instituteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "source": { "type": "string", "enum": ["PORTAL", "GITHUB"] },
+        "type": { "type": "string", "minLength": 1, "maxLength": 64 }
+      },
+      "required": ["id", "instituteId", "projectId", "source", "type"]
+    },
+    "GitConfig": {
+      "title": "GitConfig",
+      "description": "Institute Git integration configuration (secret references only, never raw secrets).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mode": { "type": "string", "enum": ["ORG_APP", "PUBLIC_ONLY"] }
+      },
+      "required": ["id", "mode"]
+    },
+    "GitLink": {
+      "title": "GitLink",
+      "description": "External GitHub repository linkage metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "owner": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "repo": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "projectId", "owner", "repo"]
+    },
+    "GitIdentity": {
+      "title": "GitIdentity",
+      "description": "User-to-GitHub login mapping and consent record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "githubLogin": { "type": "string", "minLength": 1, "maxLength": 100 }
+      },
+      "required": ["id", "userId", "githubLogin"]
+    },
+    "ContributionSummary": {
+      "title": "ContributionSummary",
+      "description": "Aggregated per-member contribution signals.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "period": { "type": "string", "enum": ["week", "month", "quarter", "all"] }
+      },
+      "required": ["id", "projectId", "period"]
+    },
+    "FairnessFlag": {
+      "title": "FairnessFlag",
+      "description": "Advisory fairness signal (not evidence of wrongdoing).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "minLength": 1, "maxLength": 64 }
+      },
+      "required": ["id", "projectId", "type"]
+    },
+    "CheckInSchedule": {
+      "title": "CheckInSchedule",
+      "description": "Configurable mentor check-in cadence and holiday windows.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "scopeType": { "type": "string", "enum": ["INSTITUTE", "PROGRAMME", "VERTICAL", "CATEGORY", "PROJECT"] }
+      },
+      "required": ["id", "scopeType"]
+    },
+    "CheckIn": {
+      "title": "CheckIn",
+      "description": "Mentor check-in record (mentorPrivateNote restricted to mentors/admins).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mentorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["SCHEDULED", "ON_TRACK", "AT_RISK", "BLOCKED", "MISSED"] }
+      },
+      "required": ["id", "projectId", "mentorId", "status"]
+    },
+    "CheckInAmendment": {
+      "title": "CheckInAmendment",
+      "description": "Append-only amendment on a locked check-in.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "checkInId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": ["id", "checkInId", "projectId"]
+    },
+    "ActivityProfile": {
+      "title": "ActivityProfile",
+      "description": "Per-category meaningful event definitions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["SOFTWARE", "HARDWARE", "THESIS_WHITE_PAPER"] }
+      },
+      "required": ["id", "category"]
+    },
+    "HealthRule": {
+      "title": "HealthRule",
+      "description": "Explainable project health threshold configuration.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "scopeType": { "type": "string", "enum": ["DEFAULT", "PROGRAMME", "CATEGORY"] }
+      },
+      "required": ["id", "scopeType"]
+    },
+    "HealthSnapshot": {
+      "title": "HealthSnapshot",
+      "description": "Immutable project health snapshot (signals only, score is null).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["NOT_STARTED", "HEALTHY", "SLOWING", "STALLED", "AT_RISK"] }
+      },
+      "required": ["id", "projectId", "status"]
+    },
+    "WebhookDelivery": {
+      "title": "WebhookDelivery",
+      "description": "Server-only webhook delivery deduplication record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": ["id"]
+    },
+    "AnalysisPolicy": {
+      "title": "AnalysisPolicy",
+      "description": "Institute-level Project Understanding safety, mode, and budget policy.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "defaultMode": { "type": "string", "enum": ["IMPORT", "NATIVE", "TOOL_RUNNER"] }
+      },
+      "required": ["id", "defaultMode"]
+    },
+    "UnderstandingRun": {
+      "title": "UnderstandingRun",
+      "description": "Project Understanding analysis run (terminal states immutable).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["QUEUED", "CLONING", "VALIDATING", "PARSING", "SUMMARISING", "CLUSTERING", "COMPLETED", "FAILED", "CANCELLED"] }
+      },
+      "required": ["id", "projectId", "status"]
+    },
+    "GraphArtifact": {
+      "title": "GraphArtifact",
+      "description": "Immutable sanitised knowledge graph artifact (restricted read).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "runId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": ["id", "runId", "projectId"]
+    },
+    "GraphDiff": {
+      "title": "GraphDiff",
+      "description": "Immutable structural diff between two Understanding runs.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": ["id", "projectId"]
+    },
+    "UnderstandingCache": {
+      "title": "UnderstandingCache",
+      "description": "Server-only cache mapping analysis key to run/artifact.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": ["id"]
     }
   },
   "firestore": {
-    "/users/{userId}": { "schema": { "$ref": "#/entities/User" }, "description": "Private user profiles (PII restricted to owner or admin)." },
+    "/users/{userId}": { "schema": { "$ref": "#/entities/User" }, "description": "Private user records (PII restricted to owner or admin)." },
+    "/user_profiles/{userId}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "Mutable PII lookup table separated from immutable audit_events." },
     "/admins/{uid}": { "schema": { "$ref": "#/entities/AdminMarker" }, "description": "Admin role markers (admin-write only)." },
     "/institutes/{instituteId}": { "schema": { "$ref": "#/entities/Institute" }, "description": "Institute config." },
-    "/departments/{departmentId}": { "schema": { "$ref": "#/entities/Department" }, "description": "Departments catalog." },
-    "/themes/{themeId}": { "schema": { "$ref": "#/entities/Theme" }, "description": "Innovation themes catalog." },
+    "/departments/{departmentId}": { "schema": { "$ref": "#/entities/Department" }, "description": "Optional school/department groupings above programmes." },
+    "/programmes/{programmeId}": { "schema": { "$ref": "#/entities/Programme" }, "description": "Configurable academic programmes (BBA, BCA, BAECO, MCA, PGDM)." },
+    "/verticals/{verticalId}": { "schema": { "$ref": "#/entities/Vertical" }, "description": "Workflow & reporting verticals (STARTUP, INNOVATION, IPR, RD)." },
+    "/metadata_schemas/{schemaId}": { "schema": { "$ref": "#/entities/MetadataSchema" }, "description": "JSON metadata schemas for categories and verticals." },
+    "/student_profiles/{profileId}": { "schema": { "$ref": "#/entities/StudentProfile" }, "description": "Student programme, batch year, and term profiles." },
+    "/expert_profiles/{profileId}": { "schema": { "$ref": "#/entities/ExpertProfile" }, "description": "IP Expert domains and category matching profiles." },
+    "/ipr_routing_rules/{ruleId}": { "schema": { "$ref": "#/entities/IprRoutingRule" }, "description": "Config-driven IPR routing decision-support rules." },
+    "/themes/{themeId}": { "schema": { "$ref": "#/entities/Theme" }, "description": "Plain project domain tags." },
     "/role_assignments/{assignmentId}": { "schema": { "$ref": "#/entities/RoleAssignment" }, "description": "Scoped role assignments." },
     "/grants/{grantId}": { "schema": { "$ref": "#/entities/Grant" }, "description": "Explicit IPR read/review grants." },
     "/projects/{projectId}": { "schema": { "$ref": "#/entities/Project" }, "description": "Innovation projects." },
@@ -412,6 +707,24 @@
     "/jobs/{jobId}": { "schema": { "$ref": "#/entities/JobRun" }, "description": "Background job runs." },
     "/exports/{exportId}": { "schema": { "$ref": "#/entities/EvidenceExport" }, "description": "Evidence exports." },
     "/idempotency_keys/{key}": { "schema": { "$ref": "#/entities/IdempotencyKey" }, "description": "Idempotency records." },
-    "/test/{docId}": { "schema": { "$ref": "#/entities/ConnectionTest" }, "description": "Connection health check doc." }
+    "/test/{docId}": { "schema": { "$ref": "#/entities/ConnectionTest" }, "description": "Connection health check doc." },
+    "/activity_events/{eventId}": { "schema": { "$ref": "#/entities/ActivityEvent" }, "description": "Insert-only unified activity events." },
+    "/git_configs/{configId}": { "schema": { "$ref": "#/entities/GitConfig" }, "description": "Git integration configs (admin only, no raw secrets)." },
+    "/git_links/{linkId}": { "schema": { "$ref": "#/entities/GitLink" }, "description": "Linked GitHub repositories (metadata only)." },
+    "/git_identities/{identityId}": { "schema": { "$ref": "#/entities/GitIdentity" }, "description": "GitHub login identity mappings and consent." },
+    "/contribution_summaries/{summaryId}": { "schema": { "$ref": "#/entities/ContributionSummary" }, "description": "Aggregated contribution summaries." },
+    "/fairness_flags/{flagId}": { "schema": { "$ref": "#/entities/FairnessFlag" }, "description": "Advisory fairness flags." },
+    "/checkin_schedules/{scheduleId}": { "schema": { "$ref": "#/entities/CheckInSchedule" }, "description": "Check-in cadence schedules." },
+    "/checkins/{checkInId}": { "schema": { "$ref": "#/entities/CheckIn" }, "description": "Mentor check-ins." },
+    "/checkin_amendments/{amendmentId}": { "schema": { "$ref": "#/entities/CheckInAmendment" }, "description": "Append-only check-in amendments." },
+    "/activity_profiles/{profileId}": { "schema": { "$ref": "#/entities/ActivityProfile" }, "description": "Category activity profiles." },
+    "/health_rules/{ruleId}": { "schema": { "$ref": "#/entities/HealthRule" }, "description": "Project health rule configs." },
+    "/health_snapshots/{snapshotId}": { "schema": { "$ref": "#/entities/HealthSnapshot" }, "description": "Immutable health snapshots." },
+    "/webhook_deliveries/{deliveryId}": { "schema": { "$ref": "#/entities/WebhookDelivery" }, "description": "Server-only webhook delivery dedupe records." },
+    "/understanding_policies/{policyId}": { "schema": { "$ref": "#/entities/AnalysisPolicy" }, "description": "Project Understanding policies." },
+    "/understanding_runs/{runId}": { "schema": { "$ref": "#/entities/UnderstandingRun" }, "description": "Project Understanding runs (terminal states immutable)." },
+    "/graph_artifacts/{artifactId}": { "schema": { "$ref": "#/entities/GraphArtifact" }, "description": "Immutable sanitised knowledge graph artifacts (restricted read)." },
+    "/graph_diffs/{diffId}": { "schema": { "$ref": "#/entities/GraphDiff" }, "description": "Immutable graph diffs." },
+    "/understanding_cache/{cacheKey}": { "schema": { "$ref": "#/entities/UnderstandingCache" }, "description": "Server-only understanding cache." }
   }
 }

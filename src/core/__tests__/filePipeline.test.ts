@@ -13,7 +13,7 @@ describe('Module A file pipeline security & immutability', () => {
     await expect(
       core.filePipeline.uploadFileVersion({
         actor: owner,
-        projectId: 'proj-braille',
+        projectId: 'proj-coldchain',
         fileName: 'notes.txt',
         mime: 'text/plain',
         bytes: enc.encode('Clean lab notes'),
@@ -26,7 +26,7 @@ describe('Module A file pipeline security & immutability', () => {
     await expect(
       core.filePipeline.uploadFileVersion({
         actor: owner,
-        projectId: 'proj-braille',
+        projectId: 'proj-coldchain',
         fileName: 'fake.txt',
         mime: 'text/plain',
         bytes: elfBytes,
@@ -38,7 +38,7 @@ describe('Module A file pipeline security & immutability', () => {
     await expect(
       core.filePipeline.uploadFileVersion({
         actor: owner,
-        projectId: 'proj-braille',
+        projectId: 'proj-coldchain',
         fileName: 'fake.pdf',
         mime: 'application/pdf',
         bytes: peBytes,
@@ -49,7 +49,7 @@ describe('Module A file pipeline security & immutability', () => {
     await expect(
       core.filePipeline.uploadFileVersion({
         actor: owner,
-        projectId: 'proj-braille',
+        projectId: 'proj-coldchain',
         fileName: 'script.txt',
         mime: 'text/plain',
         bytes: enc.encode('#!/bin/bash\necho pwned\n'),
@@ -65,7 +65,7 @@ describe('Module A file pipeline security & immutability', () => {
     const eicar = 'X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*';
     const out = await core.filePipeline.uploadFileVersion({
       actor: owner,
-      projectId: 'proj-braille',
+      projectId: 'proj-coldchain',
       fileName: 'eicar.txt',
       mime: 'text/plain',
       bytes: enc.encode(eicar),
@@ -87,14 +87,14 @@ describe('Module A file pipeline security & immutability', () => {
 
     const v1 = await core.filePipeline.uploadFileVersion({
       actor: owner,
-      projectId: 'proj-braille',
+      projectId: 'proj-coldchain',
       fileName: 'spec.txt',
       mime: 'text/plain',
       bytes: enc.encode('Revision one'),
     });
     const v2 = await core.filePipeline.uploadFileVersion({
       actor: owner,
-      projectId: 'proj-braille',
+      projectId: 'proj-coldchain',
       fileId: v1.file.id,
       fileName: 'spec.txt',
       mime: 'text/plain',

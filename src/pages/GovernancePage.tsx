@@ -15,7 +15,7 @@ import {
   Upload,
   UserCheck,
 } from 'lucide-react';
-import { apiClient, getApiSessionToken, setApiSessionToken } from '../services/apiClient';
+import { apiClient } from '../services/apiClient';
 import { useApp } from '../context/AppContext';
 import { useFirebase } from '../context/FirebaseContext';
 
@@ -123,7 +123,7 @@ const JOB_NAMES = [
   'retention_review',
 ] as const;
 
-type TabId = 'overview' | 'templates' | 'rules' | 'jobs' | 'admin' | 'dpdp';
+type TabId = 'overview' | 'scope' | 'templates' | 'rules' | 'jobs' | 'admin' | 'dpdp';
 
 function isOlderThanSixMonths(isoDate: string): boolean {
   const parsed = new Date(isoDate).getTime();
@@ -162,11 +162,25 @@ export const GovernancePage: React.FC = () => {
   const [consents, setConsents] = useState<ConsentRecord[]>([]);
   const [dpdpRequests, setDpdpRequests] = useState<DataPrincipalRequest[]>([]);
 
+  const [programmes, setProgrammes] = useState<Array<{ id: string; code: string; name: string; level: string; durationYears: number; termType: string; active: boolean }>>([]);
+  const [verticals, setVerticals] = useState<Array<{ id: string; code: string; name: string; active: boolean; milestoneTemplate: Array<{ title: string }> }>>([]);
+  const [metadataSchemas, setMetadataSchemas] = useState<Array<{ id: string; targetType: string; targetCode: string; title: string; fields: Array<{ key: string; required: boolean }>; allowedFileExtensions?: string[] }>>([]);
+  const [routingRules, setRoutingRules] = useState<Array<{ id: string; category: string; defaultRoute: string; needsLegalReview: boolean; lastVerifiedOn: string; notesShownToStudent: string }>>([]);
+  const [expertLoad, setExpertLoad] = useState<Array<{ userId: string; name: string; categories: string[]; totalActive: number; maxActiveReviews: number; activeByCategory: Record<string, number> }>>([]);
+  const [matrixDash, setMatrixDash] = useState<{
+    visibleProjectsCount: number;
+    hiddenProjectsTotalOnly: number;
+    byProgramme?: Record<string, number>;
+    byCategory?: Record<string, number>;
+    byVertical?: Record<string, number>;
+    matrix?: Array<{ programmeId: string; category: string; vertical: string; count: number }>;
+  } | null>(null);
+
   // Forms
-  const [breakGlassResourceId, setBreakGlassResourceId] = useState('ipr-pat-d1');
+  const [breakGlassResourceId, setBreakGlassResourceId] = useState('ipr-hw-coldchain-pat');
   const [breakGlassReason, setBreakGlassReason] = useState('Emergency compliance verification approved by Convener');
   const [csvText, setCsvText] = useState(
-    'name,email,departmentCode,role\nRiya Kulkarni,riya.k@college.ac.in,CSE,STUDENT_OWNER'
+    'name,email,programmeCode,role,batchYear,currentTerm,enrolmentNo\nRiya Kulkarni,riya.k@college.ac.in,BBA,STUDENT_OWNER,2026,1,BBA26099'
   );
   const [csvPreview, setCsvPreview] = useState<Array<{ rowNo: number; valid: boolean; errors: string[]; email: string }> | null>(null);
   const [newTplTitle, setNewTplTitle] = useState('');
@@ -174,10 +188,9 @@ export const GovernancePage: React.FC = () => {
   const [auditVerifyStatus, setAuditVerifyStatus] = useState<{ valid: boolean; checkedCount: number } | null>(null);
 
   const loadAuthenticatedData = useCallback(async () => {
-    if (!getApiSessionToken()) return;
     setLoading(true);
     try {
-      const [me, tplRes, ruleRes, rubricRes, jobRes, consentRes, dpdpRes, verifyRes] =
+      const [me, tplRes, ruleRes, rubricRes, jobRes, consentRes, dpdpRes, verifyRes, progRes, vertRes, schemaRes, routingRes, dashRes] =
         await Promise.all([
           apiClient.get<{ actor: { user: { email: string }; roleAssignments: Array<{ role: string }> } }>('/auth/me'),
           apiClient.get<{ items: TemplateItem[] }>('/templates'),
@@ -187,6 +200,18 @@ export const GovernancePage: React.FC = () => {
           apiClient.get<{ items: ConsentRecord[] }>('/consents'),
           apiClient.get<{ items: DataPrincipalRequest[] }>('/dpdp/requests'),
           apiClient.get<{ valid: boolean; checkedCount: number }>('/audit/verify'),
+          apiClient.get<{ items: Array<{ id: string; code: string; name: string; level: string; durationYears: number; termType: string; active: boolean }> }>('/programmes'),
+          apiClient.get<{ items: Array<{ id: string; code: string; name: string; active: boolean; milestoneTemplate: Array<{ title: string }> }> }>('/verticals'),
+          apiClient.get<{ items: Array<{ id: string; targetType: string; targetCode: string; title: string; fields: Array<{ key: string; required: boolean }>; allowedFileExtensions?: string[] }> }>('/metadata-schemas'),
+          apiClient.get<{ items: Array<{ id: string; category: string; defaultRoute: string; needsLegalReview: boolean; lastVerifiedOn: string; notesShownToStudent: string }> }>('/routing-rules'),
+          apiClient.get<{
+            visibleProjectsCount: number;
+            hiddenProjectsTotalOnly: number;
+            byProgramme?: Record<string, number>;
+            byCategory?: Record<string, number>;
+            byVertical?: Record<string, number>;
+            matrix?: Array<{ programmeId: string; category: string; vertical: string; count: number }>;
+          }>('/dashboards/projects'),
         ]);
       setActiveEmail(me.actor.user.email);
       setActiveRoles(me.actor.roleAssignments.map((r) => r.role));
@@ -198,6 +223,17 @@ export const GovernancePage: React.FC = () => {
       setConsents(consentRes.items);
       setDpdpRequests(dpdpRes.items);
       setAuditVerifyStatus(verifyRes);
+      setProgrammes(progRes.items);
+      setVerticals(vertRes.items);
+      setMetadataSchemas(schemaRes.items);
+      setRoutingRules(routingRes.items);
+      setMatrixDash(dashRes);
+      try {
+        const loadRes = await apiClient.get<{ items: Array<{ userId: string; name: string; categories: string[]; totalActive: number; maxActiveReviews: number; activeByCategory: Record<string, number> }> }>('/experts/load-by-category');
+        setExpertLoad(loadRes.items);
+      } catch {
+        setExpertLoad([]);
+      }
     } catch (err) {
       pushToast('API load failed', err instanceof Error ? err.message : 'Unable to reach /api/v1', 'error');
     } finally {
@@ -205,50 +241,22 @@ export const GovernancePage: React.FC = () => {
     }
   }, [pushToast]);
 
-  const performDevLogin = useCallback(
-    async (email: string, mfaClaim = true) => {
-      setLoading(true);
-      try {
-        const res = await apiClient.post<{
-          token: string;
-          actor: { user: { name: string; email: string }; roleAssignments: Array<{ role: string }> };
-        }>('/auth/login', {
-          email,
-          mfaClaim,
-          isDevRoleSwitch: true,
-        });
-        setApiSessionToken(res.token);
-        setActiveEmail(res.actor.user.email);
-        setActiveRoles(res.actor.roleAssignments.map((r) => r.role));
-        pushToast(`API session: ${res.actor.user.name}`, res.actor.user.email, 'success');
-        await loadAuthenticatedData();
-      } catch (err) {
-        pushToast('Role switch failed', err instanceof Error ? err.message : 'Sign-in rejected', 'error');
-      } finally {
-        setLoading(false);
-      }
-    },
-    [loadAuthenticatedData, pushToast]
-  );
-
   useEffect(() => {
     let mounted = true;
     const boot = async () => {
       try {
-        const ref = await apiClient.get<ReferencePayload>('/reference');
+        const [ref, me] = await Promise.all([
+          apiClient.get<ReferencePayload>('/reference'),
+          apiClient.getMe<{ actor: { user: { email: string; name: string }; roleAssignments: Array<{ role: string }> } }>(),
+        ]);
         if (!mounted) return;
         setReference(ref);
-        if (!getApiSessionToken()) {
-          const superAcc = ref.demoAccounts.find((a) => a.roles.includes('SUPER_ADMIN')) ?? ref.demoAccounts[0];
-          if (superAcc) {
-            await performDevLogin(superAcc.email, true);
-          }
-        } else {
-          await loadAuthenticatedData();
-        }
+        setActiveEmail(me.actor.user.email);
+        setActiveRoles(me.actor.roleAssignments.map((r) => r.role));
+        await loadAuthenticatedData();
       } catch (err) {
         if (mounted) {
-          pushToast('Reference fetch failed', err instanceof Error ? err.message : 'Check backend server', 'error');
+          pushToast('Governance load failed', err instanceof Error ? err.message : 'Sign in required', 'warning');
         }
       }
     };
@@ -256,7 +264,7 @@ export const GovernancePage: React.FC = () => {
     return () => {
       mounted = false;
     };
-  }, [loadAuthenticatedData, performDevLogin, pushToast]);
+  }, [loadAuthenticatedData, pushToast]);
 
   const handleRunJob = async (jobName: string) => {
     try {
@@ -361,6 +369,7 @@ export const GovernancePage: React.FC = () => {
 
   const tabs: Array<{ id: TabId; label: string }> = [
     { id: 'overview', label: 'Roles & Firebase' },
+    { id: 'scope', label: 'Programmes, Verticals & Routing' },
     { id: 'templates', label: 'Templates' },
     { id: 'rules', label: 'Fees & Deadlines' },
     { id: 'jobs', label: 'Background Jobs' },
@@ -505,56 +514,145 @@ export const GovernancePage: React.FC = () => {
             </p>
           </section>
 
-          {/* 10-Role Dev Role Switcher */}
+          {/* Active Verified Session */}
           <section className="lg:col-span-7 bg-white dark:bg-dark-surface border border-mist dark:border-dark-outline-variant rounded-2xl p-6 flex flex-col gap-4">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">
                 <ShieldCheck className="w-5 h-5 text-electric-violet" />
                 <h2 className="font-title text-lg font-bold text-ink dark:text-dark-on-surface">
-                  10-Role Dev Role Switcher (/api/v1/auth/login)
+                  Verified Google Session
                 </h2>
               </div>
               <span className="font-mono text-[11px] text-ink-muted">
-                Token held in JS memory only
+                Firebase ID token verified server-side
               </span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {(reference?.demoAccounts ?? []).map((acc) => {
-                const isActive = activeEmail === acc.email;
-                return (
-                  <button
-                    key={acc.id}
-                    type="button"
-                    onClick={() => void performDevLogin(acc.email, acc.mfaVerified)}
-                    className={`p-3 rounded-xl border text-left transition-colors flex items-center justify-between gap-3 ${
-                      isActive
-                        ? 'border-electric-violet bg-electric-violet-tint/50 dark:bg-dark-primary-container/30'
-                        : 'border-mist dark:border-dark-outline-variant hover:border-electric-violet'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span className="w-9 h-9 rounded-full bg-ink text-lime font-label text-xs font-bold flex items-center justify-center shrink-0">
-                        {acc.initials}
-                      </span>
-                      <div className="min-w-0">
-                        <p className="font-label text-xs font-semibold text-ink dark:text-dark-on-surface truncate">
-                          {acc.name}
-                        </p>
-                        <p className="font-mono text-[11px] text-ink-muted truncate">
-                          {acc.roles.join(', ') || 'PROJECT_TEAM'}
-                        </p>
-                      </div>
-                    </div>
-                    {isActive && <CheckCircle2 className="w-4 h-4 text-electric-violet shrink-0" />}
-                  </button>
-                );
-              })}
+            <div className="rounded-xl border border-mist dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container p-4 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="font-label text-sm font-semibold text-ink dark:text-dark-on-surface truncate">
+                  {activeEmail || 'Not signed in'}
+                </p>
+                <p className="font-mono text-xs text-ink-muted mt-1">
+                  Roles: {activeRoles.length > 0 ? activeRoles.join(' · ') : 'None assigned'}
+                </p>
+              </div>
+              <CheckCircle2 className="w-5 h-5 text-mint shrink-0" />
             </div>
-            {activeRoles.length > 0 && (
-              <p className="font-mono text-[11px] text-ink-muted">
-                Active roles: {activeRoles.join(' · ')}
-              </p>
+
+            <p className="font-body text-xs text-ink-muted leading-relaxed">
+              Role switching is disabled. Access is enforced by Google Sign-In allow-list,
+              server-side Firebase ID token verification, and Firestore security rules.
+            </p>
+          </section>
+        </div>
+      )}
+
+      {/* Programmes, Verticals, Schemas, Routing Rules, Expert Load & Matrix */}
+      {tab === 'scope' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <section className="bg-white dark:bg-dark-surface border border-mist dark:border-dark-outline-variant rounded-2xl p-5 flex flex-col gap-3">
+            <h2 className="font-title text-base font-bold text-ink dark:text-dark-on-surface">
+              Programmes ({programmes.length})
+            </h2>
+            {programmes.map((p) => (
+              <div key={p.id} className="p-3 rounded-xl border border-mist dark:border-dark-outline-variant text-xs flex justify-between gap-2">
+                <div>
+                  <span className="font-semibold text-ink dark:text-dark-on-surface">{p.code} — {p.name}</span>
+                  <p className="font-mono text-[11px] text-ink-muted">{p.level} · {p.durationYears} yrs · {p.termType}</p>
+                </div>
+                <span className="font-mono text-[11px] text-on-mint">{p.active ? 'ACTIVE' : 'INACTIVE'}</span>
+              </div>
+            ))}
+          </section>
+
+          <section className="bg-white dark:bg-dark-surface border border-mist dark:border-dark-outline-variant rounded-2xl p-5 flex flex-col gap-3">
+            <h2 className="font-title text-base font-bold text-ink dark:text-dark-on-surface">
+              Verticals ({verticals.length})
+            </h2>
+            {verticals.map((v) => (
+              <div key={v.id} className="p-3 rounded-xl border border-mist dark:border-dark-outline-variant text-xs">
+                <span className="font-semibold text-ink dark:text-dark-on-surface">{v.code} — {v.name}</span>
+                <p className="font-mono text-[11px] text-ink-muted mt-1">
+                  Milestones: {v.milestoneTemplate.map((m) => m.title).join(' → ')}
+                </p>
+              </div>
+            ))}
+          </section>
+
+          <section className="bg-white dark:bg-dark-surface border border-mist dark:border-dark-outline-variant rounded-2xl p-5 flex flex-col gap-3">
+            <h2 className="font-title text-base font-bold text-ink dark:text-dark-on-surface">
+              IPR Routing Rules (Decision Support — Needs Legal Review)
+            </h2>
+            {routingRules.map((r) => (
+              <div key={r.id} className="p-3 rounded-xl border border-mist dark:border-dark-outline-variant text-xs flex flex-col gap-1">
+                <div className="flex justify-between font-mono font-semibold">
+                  <span>{r.category} → {r.defaultRoute}</span>
+                  <span>Verified {r.lastVerifiedOn}</span>
+                </div>
+                <p className="text-ink-muted leading-relaxed">{r.notesShownToStudent}</p>
+              </div>
+            ))}
+          </section>
+
+          <section className="bg-white dark:bg-dark-surface border border-mist dark:border-dark-outline-variant rounded-2xl p-5 flex flex-col gap-3">
+            <h2 className="font-title text-base font-bold text-ink dark:text-dark-on-surface">
+              Category &amp; Vertical Metadata Schemas ({metadataSchemas.length})
+            </h2>
+            {metadataSchemas.map((s) => (
+              <div key={s.id} className="p-3 rounded-xl border border-mist dark:border-dark-outline-variant text-xs">
+                <span className="font-mono font-semibold">{s.targetType} / {s.targetCode}</span>
+                <span className="text-ink-muted ml-2">({s.fields.length} fields, {s.fields.filter((f) => f.required).length} required)</span>
+                {s.allowedFileExtensions && (
+                  <p className="font-mono text-[10px] text-ink-muted mt-1 truncate">
+                    Allowed files: {s.allowedFileExtensions.join(', ')}
+                  </p>
+                )}
+              </div>
+            ))}
+          </section>
+
+          <section className="bg-white dark:bg-dark-surface border border-mist dark:border-dark-outline-variant rounded-2xl p-5 flex flex-col gap-3">
+            <h2 className="font-title text-base font-bold text-ink dark:text-dark-on-surface">
+              Reviewer Load by Category
+            </h2>
+            {expertLoad.length === 0 ? (
+              <p className="text-xs text-ink-muted">Switch to IPR Coordinator, Convener, or Super Admin to view reviewer load.</p>
+            ) : (
+              expertLoad.map((e) => (
+                <div key={e.userId} className="p-3 rounded-xl border border-mist dark:border-dark-outline-variant text-xs font-mono">
+                  <div className="flex justify-between font-semibold">
+                    <span>{e.name}</span>
+                    <span>{e.totalActive} / {e.maxActiveReviews} active</span>
+                  </div>
+                  <p className="text-ink-muted mt-1">
+                    Covers: {e.categories.join(', ')} · SW:{e.activeByCategory.SOFTWARE} HW:{e.activeByCategory.HARDWARE} TH:{e.activeByCategory.THESIS_WHITE_PAPER}
+                  </p>
+                </div>
+              ))
+            )}
+          </section>
+
+          <section className="bg-white dark:bg-dark-surface border border-mist dark:border-dark-outline-variant rounded-2xl p-5 flex flex-col gap-3">
+            <h2 className="font-title text-base font-bold text-ink dark:text-dark-on-surface">
+              Scoped Matrix (Programme × Category × Vertical)
+            </h2>
+            {matrixDash ? (
+              <>
+                <p className="font-mono text-xs text-ink-muted">
+                  Visible: {matrixDash.visibleProjectsCount} · Hidden (total only): {matrixDash.hiddenProjectsTotalOnly}
+                </p>
+                <div className="text-xs font-mono flex flex-col gap-1 max-h-56 overflow-y-auto">
+                  {(matrixDash.matrix ?? []).map((cell, idx) => (
+                    <div key={`${cell.programmeId}-${cell.category}-${cell.vertical}-${idx}`} className="flex justify-between border-b border-mist/60 pb-1">
+                      <span>{cell.programmeId} · {cell.category} · {cell.vertical}</span>
+                      <span className="font-semibold">{cell.count}</span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <p className="text-xs text-ink-muted">Matrix loads after sign-in.</p>
             )}
           </section>
         </div>

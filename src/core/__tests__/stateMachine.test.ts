@@ -11,18 +11,40 @@ describe('IPR workflow state machine, dual approval, confirmation gate & idempot
     expect(isTransitionLegal('FILING_READY', 'PUT_ON_HOLD')).toBe(true);
   });
 
-  it('runs a complete Patent/Copyright transition sequence enforcing dual Draft 2 approval, inventor confirmation, and Idempotency-Key replay', async () => {
+  it('runs a complete Copyright software transition sequence enforcing dual Draft 2 approval, inventor confirmation, and Idempotency-Key replay', async () => {
     const core = createCoreContainer({ adapterMode: 'IN_MEMORY' });
     await core.ready;
 
     const owner = await core.auth.buildActor('u-aarav', false);
     const coord = await core.auth.buildActor('u-ipr-coord', true);
-    const expert = await core.auth.buildActor('u-expert', true);
 
-    // Use proj-route (not yet IP-held) to start a clean Copyright request
+    const project = await core.projects.createProject({
+      actor: owner,
+      title: 'Shuttle Demand Router Software',
+      abstract: 'Occupancy-driven dispatch scheduler for campus shuttles.',
+      domain: 'Smart Mobility',
+      programmeId: 'prog-mca',
+      themeId: 'theme-digital',
+      sdgTags: ['SDG 11'],
+      category: 'SOFTWARE',
+      primaryVertical: 'INNOVATION',
+      categoryMetadata: {
+        problem: 'Unbalanced campus shuttle wait times.',
+        targetUsers: 'Students & transport office',
+        techStackTags: ['TypeScript', 'Node.js'],
+        platform: 'web',
+        deploymentStatus: 'demo',
+        thirdPartyComponents: 'React (MIT), Express (MIT)',
+        usesAiMl: false,
+        personalDataHandled: false,
+      },
+      academicYear: '2026-27',
+      mentorUserId: 'u-kavita',
+    });
+
     const created = await core.ipr.createIprRequest({
       actor: owner,
-      projectId: 'proj-route',
+      projectId: project.id,
       type: 'COPYRIGHT',
       ideaForm: {
         type: 'COPYRIGHT',
@@ -34,7 +56,7 @@ describe('IPR workflow state machine, dual approval, confirmation gate & idempot
         developmentStage: 'PROTOTYPE',
         fundingOrSponsor: 'IIC Seed Fund',
         ownershipDeclaration: 'Student authored with institute consent.',
-        collegeResourcesUsed: 'CSE lab server',
+        collegeResourcesUsed: 'School of Computer Applications lab server',
         facultyGuideId: 'u-kavita',
         applicantTypeRequest: 'INSTITUTE',
         priorPublicDisclosures: [],
@@ -73,14 +95,14 @@ describe('IPR workflow state machine, dual approval, confirmation gate & idempot
     expect(replay.replayed).toBe(true);
     expect((await core.repos.auditEvents.list()).length).toBe(beforeAudit + 1);
 
-    // Approve Idea (assigns expert & creates explicit grant)
+    // Approve Idea (assigns SOFTWARE expert & creates explicit grant)
     const approvedIdea = await core.ipr.transition({
       actor: coord,
       requestId: created.id,
       transitionName: 'APPROVE_IDEA',
       payload: {
         triageOutcome: 'COPYRIGHT',
-        expertId: 'u-expert',
+        expertId: 'u-expert-sw',
         applicantType: 'INSTITUTE',
       },
     });
@@ -93,14 +115,15 @@ describe('IPR workflow state machine, dual approval, confirmation gate & idempot
       draftId: d1.id,
       expectedOptimisticVersion: d1.optimisticVersion,
       contentJson: {
-        applicant_details: 'Sahyadri Institute; Shuttle Router v1.0',
-        statement_particulars: 'Literary computer software work.',
-        work_category: 'Literary / Software',
-        language: 'TypeScript',
+        applicant_author_details: 'Applicant: Deccan School; Authors: Aarav Mehta (100%)',
+        title: 'Shuttle Demand Router Software v1.0',
+        work_category: 'Computer Program / Software',
+        language_stack: 'TypeScript, Node.js',
         publication_status: 'Unpublished',
-        author_details: 'Aarav Mehta (100%)',
         ownership: 'Authors consent to institute filing under policy.',
+        third_party_components: 'React (MIT), Express (MIT)',
         deposit_description: 'total_pages: 18, included_pages: 18',
+        no_redaction_confirm: 'Confirmed — no redactions applied',
       },
     });
     const sub1 = await core.ipr.transition({
@@ -111,7 +134,7 @@ describe('IPR workflow state machine, dual approval, confirmation gate & idempot
     expect(sub1.request.stage).toBe('DRAFT1_SUBMITTED');
 
     // Accept Draft 1 by assigned expert (must refresh actor to pick up auto-grant)
-    const expertRefreshed = await core.auth.buildActor('u-expert', true);
+    const expertRefreshed = await core.auth.buildActor('u-expert-sw', true);
     await expect(
       core.ipr.transition({
         actor: expertRefreshed,
@@ -137,7 +160,8 @@ describe('IPR workflow state machine, dual approval, confirmation gate & idempot
       expectedOptimisticVersion: d2.optimisticVersion,
       contentJson: {
         final_deposit: 'total_pages: 18, included_pages: 18',
-        further_particulars: 'Original work by team.',
+        third_party_components: 'React (MIT), Express (MIT)',
+        no_redaction_confirm: 'Confirmed — no redactions applied',
         author_noc: 'Signed NOC attached.',
       },
     });

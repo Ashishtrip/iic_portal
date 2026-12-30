@@ -3,6 +3,7 @@
 // SHA-256 verification, ClamAV mock scanning with quarantine, immutable versions, restore as new version,
 // and short-lived signed download URLs with watermark metadata for held drafts.
 
+import { ActivityService } from '../../activity/activityService';
 import { generateUuid, sha256Bytes } from '../../crypto';
 import { AppError } from '../../errors';
 import { DomainEventBus } from '../../events';
@@ -15,11 +16,30 @@ import {
   StorageAdapter,
 } from '../../repositories/interfaces';
 import { inspectFileMagicBytes, MAX_UPLOAD_BYTES } from '../../sanitize';
+import { CATEGORY_FILE_ALLOWLIST_EXTENSIONS } from '../../schemas/metadataSchemas';
 import { UnitOfWork } from '../../tx/unitOfWork';
 import { formatUtcAsIst, nowUtcIso } from '../../time';
-import { FileRecord, FileVersion, SessionActor } from '../../types';
+import { FileRecord, FileVersion, Project, SessionActor } from '../../types';
+
+function projectToResource(project: Project) {
+  return {
+    instituteId: project.instituteId,
+    programmeId: project.programmeId,
+    coProgrammeIds: project.coProgrammeIds ?? [],
+    verticals: [project.primaryVertical, ...(project.secondaryVerticals ?? [])].filter(Boolean),
+    category: project.category,
+    departmentId: project.departmentId,
+    themeId: project.themeId,
+    projectId: project.id,
+    archived: project.archived,
+    resourceType: 'PROJECT' as const,
+    resourceId: project.id,
+  };
+}
 
 export class FilePipelineService {
+  private activityService: ActivityService | null = null;
+
   constructor(
     private readonly repos: RepositoryBundle,
     private readonly storage: StorageAdapter,
@@ -29,6 +49,10 @@ export class FilePipelineService {
     private readonly events: DomainEventBus,
     private readonly clock: () => Date = () => new Date()
   ) {}
+
+  setActivityService(activity: ActivityService): void {
+    this.activityService = activity;
+  }
 
   async uploadFileVersion(params: {
     actor: SessionActor;
@@ -47,15 +71,7 @@ export class FilePipelineService {
       throw new AppError('NOT_FOUND', 'Project not found.');
     }
 
-    const decision = allow(params.actor, 'project.file.upload', {
-      instituteId: project.instituteId,
-      departmentId: project.departmentId,
-      themeId: project.themeId,
-      projectId: project.id,
-      archived: project.archived,
-      resourceType: 'PROJECT',
-      resourceId: project.id,
-    });
+    const decision = allow(params.actor, 'project.file.upload', projectToResource(project));
     if (!decision.allowed) {
       throw new AppError('NOT_FOUND', 'Project not found or upload not permitted.');
     }
@@ -65,6 +81,30 @@ export class FilePipelineService {
         'PAYLOAD_TOO_LARGE',
         `File exceeds maximum allowed size of ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB.`
       );
+    }
+
+    // Per-category file extension allow-list (HARDWARE adds design & firmware archives)
+    const ext = params.fileName.includes('.')
+      ? params.fileName.split('.').pop()!.toLowerCase()
+      : '';
+    if (ext) {
+      const schemas = await this.repos.metadataSchemas.list();
+      const catSchema = schemas.find(
+        (s) =>
+          s.instituteId === project.instituteId &&
+          s.active &&
+          s.targetType === 'CATEGORY' &&
+          s.targetCode === project.category
+      );
+      const allowedExts =
+        catSchema?.allowedFileExtensions ?? CATEGORY_FILE_ALLOWLIST_EXTENSIONS[project.category] ?? [];
+      if (allowedExts.length > 0 && !allowedExts.includes(ext)) {
+        throw new AppError(
+          'VALIDATION_FAILED',
+          `File extension ".${ext}" is not allowed for category ${project.category}. Allowed: ${allowedExts.join(', ')}.`,
+          { category: project.category, extension: ext }
+        );
+      }
     }
 
     // Magic-byte inspection (never trusts file extensions alone)
@@ -177,7 +217,8 @@ export class FilePipelineService {
             recordId: version.id,
             after: {
               projectId: project.id,
-              departmentId: project.departmentId,
+              programmeId: project.programmeId,
+              category: project.category,
               fileId: file.id,
               versionNo: version.versionNo,
               sha256: version.sha256,
@@ -218,6 +259,19 @@ export class FilePipelineService {
       }
     }
 
+    if (this.activityService) {
+      await this.activityService.record({
+        instituteId: project.instituteId,
+        projectId: project.id,
+        source: 'PORTAL',
+        type: 'FILE_VERSION_ADDED',
+        actorUserId: params.actor.user.id,
+        occurredAt: result.version.uploadedAt,
+        meta: { fileId: result.file.id, versionNo: result.version.versionNo },
+        externalEventId: `portal:fv:${result.version.id}`,
+      });
+    }
+
     return result;
   }
 
@@ -233,15 +287,7 @@ export class FilePipelineService {
     const project = await this.repos.projects.getById(file.projectId);
     if (!project || project.deletedAt) throw new AppError('NOT_FOUND', 'Project not found.');
 
-    const decision = allow(params.actor, 'project.file.upload', {
-      instituteId: project.instituteId,
-      departmentId: project.departmentId,
-      themeId: project.themeId,
-      projectId: project.id,
-      archived: project.archived,
-      resourceType: 'PROJECT',
-      resourceId: project.id,
-    });
+    const decision = allow(params.actor, 'project.file.upload', projectToResource(project));
     if (!decision.allowed) throw new AppError('NOT_FOUND', 'File not found.');
 
     const source = await this.repos.fileVersions.getById(params.sourceVersionId);
@@ -303,6 +349,18 @@ export class FilePipelineService {
         };
       },
     });
+    if (this.activityService) {
+      await this.activityService.record({
+        instituteId: project.instituteId,
+        projectId: project.id,
+        source: 'PORTAL',
+        type: 'FILE_RESTORED',
+        actorUserId: params.actor.user.id,
+        occurredAt: result.uploadedAt,
+        meta: { fileId: file.id, versionNo: result.versionNo },
+        externalEventId: `portal:fv-restore:${result.id}`,
+      });
+    }
     return result;
   }
 
@@ -317,20 +375,8 @@ export class FilePipelineService {
     if (!project) throw new AppError('NOT_FOUND', 'Project not found.');
 
     const canFlag =
-      allow(params.actor, 'ipr.stage.review_approve', {
-        instituteId: project.instituteId,
-        departmentId: project.departmentId,
-        themeId: project.themeId,
-        projectId: project.id,
-        resourceType: 'PROJECT',
-      }).allowed ||
-      allow(params.actor, 'project.record.write', {
-        instituteId: project.instituteId,
-        departmentId: project.departmentId,
-        themeId: project.themeId,
-        projectId: project.id,
-        resourceType: 'PROJECT',
-      }).allowed;
+      allow(params.actor, 'ipr.stage.review_approve', projectToResource(project)).allowed ||
+      allow(params.actor, 'project.record.write', projectToResource(project)).allowed;
 
     if (!canFlag) throw new AppError('NOT_FOUND', 'File not found.');
 
@@ -384,14 +430,7 @@ export class FilePipelineService {
     const project = await this.repos.projects.getById(version.projectId);
     if (!file || !project || project.deletedAt) throw new AppError('NOT_FOUND', 'File not found.');
 
-    const canView = allow(params.actor, 'project.dashboard.view', {
-      instituteId: project.instituteId,
-      departmentId: project.departmentId,
-      themeId: project.themeId,
-      projectId: project.id,
-      resourceType: 'PROJECT',
-      resourceId: project.id,
-    });
+    const canView = allow(params.actor, 'project.dashboard.view', projectToResource(project));
     if (!canView.allowed) {
       throw new AppError('NOT_FOUND', 'File not found.');
     }

@@ -7,7 +7,7 @@ describe('Under-18 Public Showcase consent suppression (DPDP)', () => {
     await core.ready;
 
     const convener = await core.auth.buildActor('u-convener', true);
-    const project = await core.repos.projects.getById('proj-drip');
+    const project = await core.repos.projects.getById('proj-bba-campusthrift');
     expect(project).toBeTruthy();
 
     // Without guardian consent, u-minor (Diya Kulkarni) MUST be redacted

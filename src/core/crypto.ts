@@ -45,6 +45,8 @@ export async function sha256String(input: string): Promise<string> {
   return sha256Bytes(encoder.encode(input));
 }
 
+export const sha256Hex = sha256String;
+
 export function shortDigest(hash: string, prefix = 6, suffix = 4): string {
   if (!hash || hash.length <= prefix + suffix) return hash;
   return `${hash.slice(0, prefix)}...${hash.slice(-suffix)}`;
