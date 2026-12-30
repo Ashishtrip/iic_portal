@@ -19,7 +19,8 @@ import { IprService } from './modules/moduleB/iprService';
 import { RoutingEngine } from './modules/moduleB/routingEngine';
 import { TemplateEngine } from './modules/moduleB/templateEngine';
 import { AdminService } from './modules/moduleC/adminService';
-import { createFirebaseAdapter, FirebaseAdapterConfig } from './repositories/firebaseAdapter';
+import { createFirebaseAdminAdapter } from './repositories/firebaseAdminAdapter';
+import { FirebaseAdapterConfig } from './repositories/firebaseAdapter';
 import {
   ConsoleEmailProvider,
   createInMemoryRepositories,
@@ -104,7 +105,10 @@ export function createCoreContainer(config: CoreConfig = { adapterMode: 'IN_MEMO
   let inMemoryAuditTamper: CoreContainer['__inMemoryAuditTamper'];
 
   if (config.adapterMode === 'FIREBASE' && config.firebase) {
-    const fb = createFirebaseAdapter(config.firebase);
+    const fb = createFirebaseAdminAdapter({
+      firestoreDatabaseId: config.firebase.firestoreDatabaseId,
+      storageBucket: config.firebase.storageBucket,
+    });
     repos = fb.repositories;
     storage = fb.storage;
   } else {

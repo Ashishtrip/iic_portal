@@ -12,9 +12,10 @@ import { AppError, generateRequestId, toErrorResponse } from './src/core/errors'
 import { JobName } from './src/core/foundation/jobs';
 import { buildOpenApiSpec } from './src/core/openapi';
 import { createStructuredLogger, sanitizeLogPayload } from './src/core/sanitize';
-import { SEED_INSTITUTE_ID } from './src/core/seed/seedData';
+import { SEED_INSTITUTE_ID, seedDatabase } from './src/core/seed/seedData';
 import { IprTransitionName } from './src/core/modules/moduleB/stateMachine';
 import {
+  configuredDatabaseId,
   getBootstrapAdminEmail,
   isEmailPermitted,
   verifyBearerIdToken,
@@ -120,8 +121,15 @@ export async function createApp(
             authDomain: process.env.VITE_FIREBASE_AUTH_DOMAIN || firebaseConfig.authDomain || '',
             projectId: process.env.VITE_FIREBASE_PROJECT_ID || firebaseConfig.projectId || '',
             firestoreDatabaseId:
-              process.env.VITE_FIREBASE_DATABASE_ID || firebaseConfig.firestoreDatabaseId || undefined,
-            storageBucket: process.env.VITE_FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket || '',
+              process.env.FIREBASE_DATABASE_ID ||
+              process.env.VITE_FIREBASE_DATABASE_ID ||
+              firebaseConfig.firestoreDatabaseId ||
+              undefined,
+            storageBucket:
+              process.env.FIREBASE_STORAGE_BUCKET ||
+              process.env.VITE_FIREBASE_STORAGE_BUCKET ||
+              firebaseConfig.storageBucket ||
+              '',
             messagingSenderId:
               process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || firebaseConfig.messagingSenderId || '',
             appId: process.env.VITE_FIREBASE_APP_ID || firebaseConfig.appId || '',
@@ -374,6 +382,7 @@ export async function createApp(
     res.json({
       status: 'ok',
       adapterMode: core.adapterMode,
+      firestoreDatabaseId: core.adapterMode === 'FIREBASE' ? configuredDatabaseId || '(default)' : null,
       instituteId: SEED_INSTITUTE_ID,
       timestamp: new Date().toISOString(),
       integrations,
@@ -387,9 +396,10 @@ export async function createApp(
     res.json(buildOpenApiSpec());
   });
 
-  // --- Public Reference / Directory (non-sensitive catalog for dev role switcher) ---
+  // --- Reference / Directory (requires verified auth because Admin SDK bypasses firestore.rules) ---
   api.get(
     '/reference',
+    requireAuth,
     asyncHandler(async (_req, res) => {
       const [departments, programmes, verticals, themes, users, institute] = await Promise.all([
         core.repos.departments.list(),
@@ -1214,6 +1224,33 @@ export async function createApp(
         projectCategory: (req.body?.projectCategory as ProjectCategory | 'ALL') || 'ALL',
       });
       res.status(201).json(out);
+    })
+  );
+
+  api.post(
+    '/admin/bootstrap',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const isSuperAdmin = req.actor!.roleAssignments.some((r) => r.role === 'SUPER_ADMIN');
+      if (!isSuperAdmin) {
+        throw new AppError('FORBIDDEN', 'Only Super Admin can bootstrap initial institute data.');
+      }
+      const existing = await core.repos.institutes.getById(SEED_INSTITUTE_ID);
+      if (existing) {
+        return res.json({ seeded: false, message: 'Institute data is already initialized.' });
+      }
+      await seedDatabase(core.repos, core.audit, () => new Date(), core.mockGitProvider, core.understanding);
+      await core.audit.record({
+        instituteId: SEED_INSTITUTE_ID,
+        actorId: req.actor!.user.id,
+        actorName: req.actor!.user.name,
+        actorRole: 'SUPER_ADMIN',
+        action: 'FIRESTORE_BOOTSTRAP_SEEDED',
+        recordType: 'INSTITUTE',
+        recordId: SEED_INSTITUTE_ID,
+        ip: req.actor!.ip,
+      });
+      return res.status(201).json({ seeded: true, instituteId: SEED_INSTITUTE_ID });
     })
   );
 
