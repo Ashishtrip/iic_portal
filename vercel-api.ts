@@ -5,7 +5,7 @@ let appPromise: ReturnType<typeof createApp> | null = null;
 
 function getApp() {
   if (!appPromise) {
-    appPromise = createApp().catch((err) => {
+    appPromise = createApp({ mountFrontend: false }).catch((err) => {
       appPromise = null;
       throw err;
     });

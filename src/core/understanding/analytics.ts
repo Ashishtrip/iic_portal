@@ -4,8 +4,8 @@
 
 import Graph from 'graphology';
 import louvain from 'graphology-communities-louvain';
-import pagerank from 'graphology-metrics/centrality/pagerank';
-import betweenness from 'graphology-metrics/centrality/betweenness';
+import pagerank from 'graphology-metrics/centrality/pagerank.js';
+import betweenness from 'graphology-metrics/centrality/betweenness.js';
 import forceAtlas2 from 'graphology-layout-forceatlas2';
 import {
   DomainGraph,
